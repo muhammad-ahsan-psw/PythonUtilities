@@ -6,6 +6,9 @@ import difflib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
+import shutil
+import subprocess
+import tempfile
 
 CRF_ROOT = r"D:\Documents\CRFs"
 
@@ -32,6 +35,11 @@ MAX_RECENT_URLS = 5
 # How many recent CRF numbers to keep in the dropdown
 MAX_RECENT_CRFS = 10
 SCRIPT_FOLDERS = ("SIT Scripts", "Dev Scripts", "QA Scripts", "Staging Scripts")
+MAX_RECENT_SPS = 15
+BC_TEMP_DIR = os.path.join(tempfile.gettempdir(), "SPGenerator_BC")
+BC_CANDIDATES = (
+    r"D:\SOFTWARE\Beyond.Compare.4.4.2.26348.Portable-BlackJoomla.com\Beyond.Compare.4.4.2.26348.Portable-BlackJoomla.com\App\BCompare64\BCompare.exe",
+)
 
 def _darken(hex_color, factor=0.88):
     hex_color = hex_color.lstrip("#")
@@ -415,8 +423,7 @@ def resource_path(relative_path):
 
 
 CONFIG_FILE = os.path.join(resource_base_dir(), "sp_generator_config.json")
-CONFIG_KEYS = ("crf_root", "crf_number", "crf_numbers", "sit_folder", "sample_urls", "script_folder")
-
+CONFIG_KEYS = ("crf_root", "crf_number", "crf_numbers", "sit_folder", "sample_urls", "script_folder", "recent_sps", "muted_sps", "beyond_compare_path")
 
 def load_config():
     try:
@@ -436,7 +443,7 @@ def load_config():
                         result[k] = []
                 elif isinstance(v, str):
                     result[k] = v
-                elif k == "crf_numbers":
+                elif k in ("crf_numbers", "recent_sps", "muted_sps"):
                     result[k] = [c for c in v if isinstance(c, str) and c.strip()] if isinstance(v, list) else []
             return result
     except (OSError, ValueError):
@@ -529,7 +536,6 @@ def read_sql(path):
     with open(path, "r", encoding="utf-8-sig") as file:
         return file.read()
 
-
 def find_crf_folder(crf_root, crf_number):
     if not os.path.isdir(crf_root):
         raise FileNotFoundError("CRF root folder does not exist:\n" + crf_root)
@@ -555,6 +561,18 @@ def find_crf_folder(crf_root, crf_number):
         )
     return matches[0]
 
+def find_sp_elsewhere(crf_root, sp_name):
+    """[(crf_folder, script_folder)] whose scripts folder holds <sp_name>.sql, newest file first."""
+    hits = []
+    try:
+        for folder in os.listdir(crf_root):
+            for sf in SCRIPT_FOLDERS:
+                path = os.path.join(crf_root, folder, sf, sp_name + ".sql")
+                if os.path.isfile(path):
+                    hits.append((os.path.getmtime(path), os.path.join(crf_root, folder), sf))
+    except OSError:
+        pass
+    return [(c, s) for _t, c, s in sorted(hits, reverse=True)]
 
 def name_problem(expected, sql_text, label):
     """Return a message if the SP name inside sql_text differs from expected."""
@@ -580,6 +598,131 @@ def action_problem(label, sql_text, is_backup, has_backup):
     if not is_backup and not has_backup and action == "ALTER":
         return label + ": new SP (no Backup), so it should be CREATE PROCEDURE but has ALTER."
     return None
+
+def normalize_sql(text):
+    """For 'unchanged' checks: ignore CRLF, trailing spaces, and CREATE vs ALTER on the header."""
+    text = "\n".join(l.rstrip() for l in (text or "").replace("\r\n", "\n").strip().split("\n"))
+    return re.sub(r"\b(?:CREATE\s+OR\s+ALTER|CREATE|ALTER)(\s+PROC(?:EDURE)?\b)", r"ALTER\1", text, count=1, flags=re.IGNORECASE)
+
+def sql_sanitize(text):
+    """Blank out comments, string literals and [bracketed] names (newlines kept, so line numbers stay valid).
+    Returns (clean_text, issues)."""
+    text = text or ""
+    out, issues, i, n = [], [], 0, len(text)
+    blank = lambda s: re.sub(r"[^\n]", " ", s)
+    while i < n:
+        two = text[i:i + 2]
+        if two == "--":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+        elif two == "/*":
+            j = text.find("*/", i + 2)
+            if j < 0:
+                issues.append("unclosed /* comment")
+                j = n
+            else:
+                j += 2
+        elif text[i] == "'":
+            j = i + 1
+            while j < n and not (text[j] == "'" and text[j + 1:j + 2] != "'"):
+                j += 2 if text[j] == "'" else 1
+            if j >= n:
+                issues.append("unclosed string literal")
+            j = min(j + 1, n)
+        elif text[i] == "[":
+            j = text.find("]", i)
+            j = i + 1 if j < 0 else j + 1
+        else:
+            out.append(text[i])
+            i += 1
+            continue
+        out.append(blank(text[i:j]))
+        i = j
+    return "".join(out), issues
+
+
+def syntax_problems(sql_text):
+    """Heuristic sanity check (not a T-SQL parser): comments, strings, parentheses, BEGIN/CASE vs END."""
+    clean, issues = sql_sanitize(sql_text)
+    if "*/" in clean:
+        issues.append("stray */ without a matching /*")
+    depth = 0
+    for ch in clean:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                break
+    if depth != 0:
+        issues.append("unbalanced parentheses")
+    opens = len(re.findall(
+        r"(?<![@#\w.])(?:BEGIN(?!\s+(?:TRAN|TRANSACTION|DISTRIBUTED)\b)|CASE)\b", clean, re.I))
+    closes = len(re.findall(r"(?<![@#\w.])END\b", clean, re.I))
+    if opens != closes:
+        issues.append("BEGIN/CASE vs END count mismatch (%d vs %d)" % (opens, closes))
+    return issues
+
+
+_STMT_END = frozenset((
+    "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "DECLARE", "SET", "IF", "ELSE", "WHILE", "BEGIN",
+    "END", "EXEC", "EXECUTE", "RETURN", "PRINT", "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMIT",
+    "ROLLBACK", "RAISERROR", "THROW", "OPEN", "CLOSE", "FETCH", "GOTO", "GO", "USE"))
+_DML_SKIP_PREV = frozenset(("ON", "FOR", "THEN", "GRANT", "DENY", "REVOKE", "AFTER", "OF", ","))
+
+
+def risky_statements(sql_text):
+    """DROP (except temp tables), TRUNCATE TABLE (except #temp), DELETE/UPDATE without a top-level WHERE.
+    Temp tables / table variables are ignored. Text inside strings (dynamic SQL) is not scanned."""
+    clean, _issues = sql_sanitize(sql_text)
+    found = []
+    line = lambda pos: clean.count("\n", 0, pos) + 1
+
+    for m in re.finditer(r"(?<![@#\w.])DROP\s+(?!TABLE\s+(?:IF\s+EXISTS\s+)?#)\w+(?:\s+\S+)?", clean, re.I):
+        found.append((line(m.start()), " ".join(m.group(0).split())))
+    for m in re.finditer(r"(?<![@#\w.])TRUNCATE\s+TABLE\s+(?!#)\S+", clean, re.I):
+        found.append((line(m.start()), " ".join(m.group(0).split())))
+
+    for m in re.finditer(r"(?<![@#\w.])(DELETE|UPDATE)\b(?!\s*\(|\s+STATISTICS)", clean, re.I):
+        prev = re.search(r"(\w+|,)\s*$", clean[max(0, m.start() - 40):m.start()])
+        if prev and prev.group(1).upper() in _DML_SKIP_PREV:
+            continue                                   # ON DELETE CASCADE, FOR UPDATE, MERGE ... THEN UPDATE
+        if re.match(r"\s*(?:FROM\s+)?[#@]", clean[m.end():], re.I):
+            continue                                   # temp table / table variable
+        has_where, depth, cases = False, 0, 0
+        set_seen = m.group(1).upper() != "UPDATE"      # UPDATE's own SET must not end the statement
+        for t in re.finditer(r"[A-Za-z_@#][\w@#$]*|[();]", clean[m.end():]):
+            w = t.group(0).upper()
+            if w == "(":
+                depth += 1
+            elif w == ")":
+                depth -= 1
+                if depth < 0:
+                    break
+            elif depth:
+                continue
+            elif w == ";":
+                break
+            elif w == "CASE":
+                cases += 1
+            elif w == "END":
+                if cases:
+                    cases -= 1
+                else:
+                    break
+            elif cases:
+                continue
+            elif w == "WHERE":
+                has_where = True
+                break
+            elif w == "SET" and not set_seen:
+                set_seen = True
+            elif w in _STMT_END:
+                break
+        if not has_where:
+            found.append((line(m.start()), m.group(1).upper() + " without WHERE"))
+
+    return ["line %d: %s" % item for item in sorted(found)]
 
 # ============================================================
 #               COMPARE WINDOW (full screen / multi-file)
@@ -675,6 +818,119 @@ def group_hunks(change_rows):
             hunks.append((row, row))
     return hunks
 
+class DiffSearch(tk.Frame):
+    """Find bar for a pair of read-only diff panes (Both / Left / Right)."""
+
+    def __init__(self, parent, left, right):
+        super().__init__(parent, bg=COLOR_CARD)
+        self.panes = {"left": left, "right": right}
+        self.query = tk.StringVar()
+        self.side = tk.StringVar(value="both")
+        self.case = tk.BooleanVar(value=False)
+        self.matches, self.pos = [], -1
+
+        for w in (left, right):
+            w.tag_configure("search", background="#fde68a", foreground="#78350f")
+            w.tag_configure("search_current", background="#f97316", foreground="white")
+            w.tag_raise("search")
+            w.tag_raise("search_current")
+            w.tag_raise("sel")
+
+        for name, w in self.panes.items():
+            w.bind("<Button-1>", lambda _e, n=name: self._on_pane_click(n), add="+")    
+
+        tk.Label(self, text="Find:", font=(FONT, 9, "bold"), bg=COLOR_CARD,
+                 fg=COLOR_TEXT).pack(side="left", padx=(0, 6))
+        self.entry = make_entry(self, textvariable=self.query, width=28)
+        self.entry.pack(side="left", ipady=3, padx=(0, 8))
+        for text, value in (("Both", "both"), ("Left", "left"), ("Right", "right")):
+            make_chip(self, text, self.side, value, self.refresh).pack(side="left", padx=(0, 4))
+        make_chip(self, "Aa", self.case, command=self.refresh).pack(side="left", padx=(4, 8))
+        make_button(self, "Prev", lambda: self.step(-1), COLOR_TEAL,
+                    pady=3, padx=10, font_size=9).pack(side="left", padx=(0, 4))
+        make_button(self, "Next", lambda: self.step(1), COLOR_TEAL,
+                    pady=3, padx=10, font_size=9).pack(side="left")
+        self.count_lbl = tk.Label(self, font=(FONT, 9, "bold"), bg=COLOR_CARD, fg=COLOR_MUTED)
+        self.count_lbl.pack(side="left", padx=10)
+
+        self.query.trace_add("write", lambda *_: self.refresh())
+        self.entry.bind("<Return>", lambda _e: self.step(1))
+        self.entry.bind("<Shift-Return>", lambda _e: self.step(-1))
+        self.entry.bind("<Escape>", self._on_escape)
+
+    # def focus_entry(self):
+    #     pane, self.last_pane = self.last_pane, None    # a click applies to the next Ctrl+F only
+    #     if pane and self.side.get() != pane:
+    #         self.side.set(pane)                        # chips repaint themselves via the variable
+    #         self.refresh()
+    #     self.entry.focus_set()
+    #     self.entry.selection_range(0, tk.END)
+    #     return "break"
+
+    def focus_entry(self):
+        self.entry.focus_set()
+        self.entry.selection_range(0, tk.END)
+        return "break"
+
+    def _on_pane_click(self, name):
+        self.panes[name].focus_set()
+        if self.side.get() != name:
+            self.side.set(name)          # chips repaint immediately via the variable
+            self.refresh(jump=False)     # re-scope any active search without scrolling
+
+    def _on_escape(self, _e):
+        self.side.set("both")
+        self.query.set("")                    # clears the text and the highlights
+        self.winfo_toplevel().focus_set()     # leave the Find box
+        return "break"                        # don't let the window see this Esc
+
+    def refresh(self, jump=True):
+        """Re-run the search (call after the panes are repainted; jump=False keeps the scroll position)."""
+        for w in self.panes.values():
+            w.tag_remove("search", "1.0", tk.END)
+            w.tag_remove("search_current", "1.0", tk.END)
+        self.matches, self.pos = [], -1
+
+        q = self.query.get()
+        if q:
+            n = tk.IntVar()
+            for name, w in self.panes.items():
+                if self.side.get() not in ("both", name):
+                    continue
+                start = "1.0"
+                while True:
+                    idx = w.search(q, start, stopindex=tk.END, nocase=not self.case.get(), count=n)
+                    if not idx or not n.get():
+                        break
+                    end = "%s+%dc" % (idx, n.get())
+                    w.tag_add("search", idx, end)
+                    self.matches.append((w, name, idx, end))
+                    start = end
+            self.matches.sort(key=lambda m: (int(m[2].split(".")[0]), m[1] == "right",
+                                             int(m[2].split(".")[1])))
+
+        if not q:
+            self.count_lbl.config(text="")
+        elif not self.matches:
+            self.count_lbl.config(text="No matches")
+        elif jump:
+            self.step(1)
+        else:
+            self.count_lbl.config(text="%d found" % len(self.matches))
+
+    def step(self, direction):
+        if not self.matches:
+            return "break"
+        self.pos = (self.pos + direction) % len(self.matches)
+        w, name, a, b = self.matches[self.pos]
+        for p in self.panes.values():
+            p.tag_remove("search_current", "1.0", tk.END)
+        w.tag_add("search_current", a, b)
+        w.see(a)
+        other = self.panes["right" if name == "left" else "left"]
+        other.yview_moveto(w.yview()[0])      # keep both panes on the same row
+        self.count_lbl.config(text="%d / %d" % (self.pos + 1, len(self.matches)))
+        return "break"
 
 class CompareWindow(tk.Toplevel):
     """Resizable side-by-side compare window.
@@ -693,6 +949,7 @@ class CompareWindow(tk.Toplevel):
         self.nav_index = -1
         self._syncing = False
         self._xsyncing = False
+        self._last_esc = -10**9
 
         self.title("Compare Files")
         self.geometry("1400x850")
@@ -743,6 +1000,8 @@ class CompareWindow(tk.Toplevel):
         self.fs_btn = make_button(inner, "Full Screen (F11)", self.toggle_fullscreen,
                                   COLOR_TEAL, pady=4, padx=10, font_size=9)
         self.fs_btn.pack(side="right")
+        make_button(inner, "Open in Beyond Compare", self.open_in_bc, COLOR_ACCENT,
+            pady=4, padx=10, font_size=9).pack(side="right", padx=(0, 6))
 
         # Row 2: view controls (variables shared with the main Diff tab)
         bar = tk.Frame(self, bg=COLOR_CARD)
@@ -756,7 +1015,7 @@ class CompareWindow(tk.Toplevel):
         make_button(bar, "Next Change", self.next_change, COLOR_TEAL,
                     pady=3, padx=10, font_size=9).pack(side="left")
         tk.Label(
-            bar, text="F7/F8 prev/next change   Ctrl+←/→ prev/next file   F11 full screen",
+            bar, text="F7/F8 prev/next change   Ctrl+←/→ prev/next file   Ctrl+F find   F11 full screen",
             font=(FONT, 9), bg=COLOR_CARD, fg=COLOR_MUTED,
         ).pack(side="right")
 
@@ -807,12 +1066,18 @@ class CompareWindow(tk.Toplevel):
             lambda n: self._xview("scroll", n, "units"),
         )
 
+        self.finder = DiffSearch(self, self.left, self.right)
+        self.finder.pack(fill="x", padx=10, pady=(6, 0), before=panes)
+        self.bind("<Control-f>", lambda _e: self.finder.focus_entry())
+        self.bind("<F3>", lambda _e: self.finder.step(1))
+        self.bind("<Shift-F3>", lambda _e: self.finder.step(-1))
+
         self.bind("<F8>", lambda _e: self.next_change())
         self.bind("<F7>", lambda _e: self.prev_change())
         self.bind("<Control-Right>", lambda _e: self.show_item(self.index + 1))
         self.bind("<Control-Left>", lambda _e: self.show_item(self.index - 1))
         self.bind("<F11>", self.toggle_fullscreen)
-        self.bind("<Escape>", lambda _e: self.set_fullscreen(False))
+        self.bind("<Escape>", self.on_escape)
 
     def _make_text(self, parent):
         w = tk.Text(
@@ -868,6 +1133,12 @@ class CompareWindow(tk.Toplevel):
         finally:
             self._xsyncing = False
 
+    def on_escape(self, event):
+        """Esc twice within 0.8s exits; a single Esc does nothing."""
+        if event.time - self._last_esc <= 800:
+            self.set_fullscreen(False)
+        self._last_esc = event.time
+
     def toggle_fullscreen(self, _event=None):
         self.set_fullscreen(not bool(self.attributes("-fullscreen")))
 
@@ -876,9 +1147,13 @@ class CompareWindow(tk.Toplevel):
             self.destroy()
             return
         self.attributes("-fullscreen", on)
-        self.fs_btn.config(text="Exit Full Screen (Esc)" if on else "Full Screen (F11)")
+        self.fs_btn.config(text="Double Esc exit full screen" if on else "Full Screen (F11)")
 
     # ---------- content ----------
+    def open_in_bc(self):
+        name, old, new = self.items[self.index]
+        self.app.open_in_beyond_compare(name.replace("  [New]", ""), old, new)
+        
     def show_item(self, i):
         i %= len(self.items)
         self.index = i
@@ -933,6 +1208,7 @@ class CompareWindow(tk.Toplevel):
         self._paint(self.left, left_view)
         self._paint(self.right, right_view)
         paint_inline(self.left, self.right, left_view, right_view)
+        self.finder.refresh(jump=False)
 
     @staticmethod
     def _paint(widget, rows):
@@ -990,6 +1266,10 @@ class SPFileGenerator:
         self.script_folder_var = tk.StringVar(value=saved_folder if saved_folder in SCRIPT_FOLDERS else SCRIPT_FOLDERS[0])
         self.sp_name_var = tk.StringVar()
         self.is_new_var = tk.BooleanVar(value=False)
+        self.mute_risky_var = tk.BooleanVar(value=False)
+        self.recent_sps = list(cfg.get("recent_sps") or [])
+        self.muted_sps = {s.lower() for s in (cfg.get("muted_sps") or [])}
+        self.bc_path = cfg.get("beyond_compare_path", "")
         # When True and is_new: on Generate, use SP name from Modified tab content
         # and rename the on-disk file (replace old filename with the new name).
         self.rename_from_script_var = tk.BooleanVar(value=False)
@@ -1005,6 +1285,9 @@ class SPFileGenerator:
             self.crf_numbers.insert(0, last_crf)   # migrate existing single saved value
 
         self._build_ui()
+        self._clean_state = self._tab_state()
+        self.sp_name_var.trace_add("write", lambda *_: self.sync_mute_var())
+        shutil.rmtree(BC_TEMP_DIR, ignore_errors=True)   # old Beyond Compare temp copies
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def save_settings(self):
@@ -1016,6 +1299,9 @@ class SPFileGenerator:
                 "sit_folder": self.sit_folder_var.get().strip(),
                 "sample_urls": self.sample_urls[:MAX_RECENT_URLS],
                 "script_folder": self.script_folder_var.get(),
+                "recent_sps": self.recent_sps[:MAX_RECENT_SPS],
+                "muted_sps": sorted(self.muted_sps),
+                "beyond_compare_path": self.bc_path,
             })
         except OSError:
             pass  # settings are a convenience; never block the tool
@@ -1039,7 +1325,102 @@ class SPFileGenerator:
         self.crf_combo["values"] = self.crf_numbers
         self.save_settings()
 
+    def remember_sp(self, name):
+        name = (name or "").strip()
+        if not name:
+            return
+        self.recent_sps = ([name] + [s for s in self.recent_sps if s.lower() != name.lower()])[:MAX_RECENT_SPS]
+        self.sp_combo["values"] = self.recent_sps
+        self.save_settings()
+
+    # ---- risky-warning mute (per SP) ----
+    def sync_mute_var(self):
+        self.mute_risky_var.set(clean_sp_name(self.sp_name_var.get()).lower() in self.muted_sps)
+
+    def on_mute_toggle(self):
+        name = clean_sp_name(self.sp_name_var.get())
+        if not name:
+            self.mute_risky_var.set(False)
+            messagebox.showinfo("SP Name Required", "Enter or open an SP first.")
+            return
+        if self.mute_risky_var.get():
+            self.muted_sps.add(name.lower())
+        else:
+            self.muted_sps.discard(name.lower())
+        self.save_settings()
+
+    # ---- unsaved changes ----
+    def _tab_state(self):
+        return (self.modified_text.get("1.0", "end-1c").rstrip(),
+                self.backup_text.get("1.0", "end-1c").rstrip())
+
+    def mark_clean(self):
+        self._clean_state = self._tab_state()
+
+    def confirm_discard(self):
+        """True when the tabs match what was last opened/saved, or the user agrees to discard edits."""
+        if self._tab_state() == self._clean_state:
+            return True
+        return messagebox.askyesno(
+            "Unsaved Changes",
+            "The Modified / Backup tabs have changes that were not written to files.\n\nDiscard them?",
+            icon="warning",
+        )
+
+    # ---- Beyond Compare ----
+    def get_bc_path(self):
+        if self.bc_path and os.path.isfile(self.bc_path):
+            return self.bc_path
+        for p in BC_CANDIDATES + (shutil.which("BCompare") or "",):
+            if p and os.path.isfile(p):
+                self.bc_path = p
+                self.save_settings()
+                return p
+        messagebox.showinfo("Beyond Compare", "Select BCompare.exe (portable or installed).")
+        p = filedialog.askopenfilename(
+            title="Select BCompare.exe",
+            filetypes=[("BCompare.exe", "BCompare.exe"), ("Executable", "*.exe")],
+        )
+        if not p:
+            return None
+        self.bc_path = p
+        self.save_settings()
+        return p
+
+    def open_in_beyond_compare(self, name, old_text, new_text):
+        bc = self.get_bc_path()
+        if not bc:
+            return
+        safe = re.sub(r"[^\w.\-]+", "_", name).strip("_") or "SP"
+        try:
+            left_dir = os.path.join(BC_TEMP_DIR, "Backup")
+            right_dir = os.path.join(BC_TEMP_DIR, "Modified")
+            os.makedirs(left_dir, exist_ok=True)
+            os.makedirs(right_dir, exist_ok=True)
+            left = os.path.join(left_dir, safe + ".sql")
+            right = os.path.join(right_dir, safe + ".sql")
+            for path, text in ((left, old_text), (right, new_text)):
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+            subprocess.Popen(
+                [bc, left, right, "/title1=Backup_" + safe, "/title2=Modified_" + safe],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception as ex:
+            messagebox.showerror("Beyond Compare", str(ex))
+
+    def open_diff_in_bc(self):
+        modified = self.modified_text.get("1.0", "end-1c")
+        backup = "" if self.is_new_var.get() else self.backup_text.get("1.0", "end-1c")
+        if not modified.strip():
+            messagebox.showwarning("Modified SP Required", "Enter or open the modified SP script.")
+            return
+        name = clean_sp_name(self.sp_name_var.get()) or extract_sp_name(modified) or "Current_SP"
+        self.open_in_beyond_compare(name, backup, modified)    
+
     def on_close(self):
+        if not self.confirm_discard():
+            return
         self.save_settings()
         self.root.destroy()
 
@@ -1143,9 +1524,12 @@ class SPFileGenerator:
         )
 
         make_field_label(top, "SP Name").grid(row=3, column=0, sticky="w", padx=(0, 14), pady=5)
-        sp_entry = make_entry(top, textvariable=self.sp_name_var)
+        self.sp_combo = ttk.Combobox(top, textvariable=self.sp_name_var, font=LABEL_FONT, values=self.recent_sps)
+        sp_entry = self.sp_combo
         sp_entry.grid(row=3, column=1, sticky="ew", pady=5, ipady=5)
         sp_entry.bind("<Return>", lambda _event: self.open_sp_files())
+        sp_entry.bind("<<ComboboxSelected>>", lambda _event: self.open_sp_files())
+        
         make_button(top, "Open SP Files", self.open_sp_files, COLOR_TEAL, bold=True, pady=6).grid(
             row=3, column=2, sticky="ew", padx=(10, 0), pady=5
         )
@@ -1156,6 +1540,9 @@ class SPFileGenerator:
             self.is_new_var,
             command=self.on_new_toggle,
         ).grid(row=4, column=1, sticky="w", pady=(10, 2))
+
+        make_check(top, "Mute risky warnings", self.mute_risky_var,
+            command=self.on_mute_toggle).grid(row=4, column=2, sticky="w", padx=(10, 0), pady=(10, 2))
 
         # Shown only when an existing single-file SP was opened (is_new).
         # If checked: on Generate use the SP name from the Modified tab script
@@ -1316,6 +1703,10 @@ class SPFileGenerator:
         )
         fs_btn.pack(side="left")
         add_tooltip(fs_btn, "Full screen compare of this SP")
+        make_button(
+            diff_toolbar, "Open in Beyond Compare", self.open_diff_in_bc,
+            COLOR_ACCENT, pady=3, padx=10, font_size=9,
+        ).pack(side="left", padx=(4, 0))
 
         tk.Label(
             diff_toolbar,
@@ -1387,6 +1778,17 @@ class SPFileGenerator:
 
         self._configure_diff_tags()
         self._bind_diff_scroll_sync()
+        self.diff_search = DiffSearch(diff_frame, self.diff_left, self.diff_right)
+        self.diff_search.pack(fill="x", padx=10, pady=(6, 0), before=diff_panes)
+        self.root.bind("<Control-f>", lambda _e: self.diff_search.focus_entry()
+                if self.notebook.index("current") == 2 else None)
+        for w in (self.diff_left, self.diff_right):
+            w.bind("<Control-f>", lambda _e: self.diff_search.focus_entry())
+            # self.root.bind("<F3>", lambda _e: self.diff_search.step(1)
+            #     if self.notebook.index("current") == 2 else None)
+            # self.root.bind("<Shift-F3>", lambda _e: self.diff_search.step(-1)
+            #     if self.notebook.index("current") == 2 else None)
+            
 
     def browse_crf_root(self):
         folder = filedialog.askdirectory(
@@ -1471,6 +1873,75 @@ class SPFileGenerator:
         widget.delete("1.0", tk.END)
         widget.insert("1.0", content)
 
+    def switch_to_crf_folder(self, crf_folder, script_folder):
+        """Point CRF Number, Scripts Folder and Output Scripts Folder at an existing location."""
+        name = os.path.basename(crf_folder)
+        m = re.match(r"[A-Za-z]+-\d+", name)
+        crf = m.group(0) if m else name
+        try:    # use the short CRF number only if it resolves to this same folder
+            same = os.path.normcase(find_crf_folder(self.crf_root_var.get().strip(), crf)) \
+                == os.path.normcase(crf_folder)
+        except Exception:
+            same = False
+        if not same:
+            crf = name
+        self.crf_var.set(crf)
+        self.remember_crf_number(crf)
+        self.script_folder_var.set(script_folder)
+        self.sit_folder_var.set(os.path.join(crf_folder, script_folder))
+        self.save_settings()
+
+    def choose_sp_location(self, message, hits):
+        """Modal list of (crf_folder, script_folder); returns the chosen pair, or None for Stay Here."""
+        win = tk.Toplevel(self.root)
+        win.title("SP Found in Another Location")
+        win.configure(bg=COLOR_BG)
+        win.transient(self.root)
+        win.minsize(520, 300)
+
+        tk.Label(win, text=message, font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT,
+                 justify="left", wraplength=580, anchor="w").pack(fill="x", padx=14, pady=(14, 6))
+
+        table = tk.Frame(win, bg=COLOR_BG)
+        table.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        tree = ttk.Treeview(table, columns=("crf", "folder"), show="headings",
+                            selectmode="browse", height=min(len(hits), 8))
+        tree.heading("crf", text="CRF Folder", anchor="w")
+        tree.heading("folder", text="Scripts Folder", anchor="w")
+        tree.column("crf", width=380, anchor="w")
+        tree.column("folder", width=130, anchor="w", stretch=False)
+        tree.pack(fill="both", expand=True)
+        for i, (crf_folder, script_folder) in enumerate(hits):
+            tree.insert("", "end", iid=str(i), values=(os.path.basename(crf_folder), script_folder))
+        tree.selection_set("0")
+        tree.focus("0")
+
+        chosen = [None]
+
+        def accept(_e=None):
+            sel = tree.selection()
+            if sel:
+                chosen[0] = hits[int(sel[0])]
+            win.destroy()
+
+        tree.bind("<Double-1>", lambda e: accept() if tree.identify_row(e.y) else None)
+        tree.bind("<Return>", accept)
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+        btns = tk.Frame(win, bg=COLOR_BG)
+        btns.pack(fill="x", padx=14, pady=(0, 14))
+        make_button(btns, "Switch & Open", accept, COLOR_GREEN, bold=True).pack(side="right")
+        make_button(btns, "Stay Here", win.destroy, COLOR_ACCENT).pack(side="right", padx=(0, 8))
+
+        w, h = 640, 360
+        x = (win.winfo_screenwidth() - w) // 2
+        y = (win.winfo_screenheight() - h) // 2
+        win.geometry("{}x{}+{}+{}".format(w, h, x, y))
+        tree.focus_set()
+        win.grab_set()
+        self.root.wait_window(win)
+        return chosen[0]
+
     def open_sp_files(self):
         output_dir = self.sit_folder_var.get().strip()
         if not output_dir or not os.path.isdir(output_dir):
@@ -1484,6 +1955,12 @@ class SPFileGenerator:
         if not sp_name:
             messagebox.showwarning("SP Name Required", "Enter the stored procedure name.")
             return
+        
+        if not self.confirm_discard():
+            if self._opened_sp_path:   # put the name back so it matches the tabs
+                self.sp_name_var.set(os.path.splitext(os.path.basename(self._opened_sp_path))[0])
+            return
+        
         self.sp_name_var.set(sp_name)
 
         modified_path = os.path.join(output_dir, sp_name + ".sql")
@@ -1491,19 +1968,32 @@ class SPFileGenerator:
 
         self.modified_text.delete("1.0", tk.END)
         self.backup_text.delete("1.0", tk.END)
+        self.mark_clean()
         self.set_update_mode(False)
         self._opened_sp_path = None
         self.rename_from_script_var.set(False)
         self.rename_cb.grid_remove()
 
         if not os.path.isfile(modified_path):
+            hits = find_sp_elsewhere(self.crf_root_var.get().strip(), sp_name)
+            if hits:
+                pick = self.choose_sp_location(
+                    "No file found for " + sp_name + " in:\n\n" + output_dir
+                    + "\n\nIt exists in the location(s) below. Select one and click Switch & Open, "
+                    "or click Stay Here to paste the scripts and create it in the current folder.",
+                    hits,
+                )
+                if pick:
+                    self.switch_to_crf_folder(*pick)
+                    self.open_sp_files()
+                return
             messagebox.showwarning(
                 "SP Not Found",
                 "No file found for " + sp_name + " in:\n\n" + output_dir
                 + "\n\nPaste the scripts in the tabs and click Update SQL Files to create it.",
             )
             return
-
+    
         try:
             self._set_text(self.modified_text, read_sql(modified_path))
             self.set_update_mode(True)
@@ -1534,6 +2024,9 @@ class SPFileGenerator:
                     "renamed (old file replaced) on Update.",
                 )
                 self.refresh_diff()
+        
+            self.mark_clean()
+            self.remember_sp(sp_name)
 
         except Exception as ex:
             messagebox.showerror("Read Failed", str(ex))
@@ -1541,6 +2034,8 @@ class SPFileGenerator:
     def clear_inputs(self, notify=True):
         # if not messagebox.askyesno("Clear", "Clear both SQL tabs and the SP name?"):
         #     return
+        if notify and not self.confirm_discard():
+            return
         self._diff_full_left = []
         self._diff_full_right = []
         self._diff_change_rows = []
@@ -1550,6 +2045,7 @@ class SPFileGenerator:
         self._diff_context.set(False)
         self._set_diff_text(self.diff_left, [])
         self._set_diff_text(self.diff_right, [])
+        self.diff_search.refresh(jump=False)
         self.modified_text.delete("1.0", tk.END)
         self.backup_text.delete("1.0", tk.END)
         self.sp_name_var.set("")
@@ -1559,6 +2055,7 @@ class SPFileGenerator:
         self._opened_sp_path = None
         self.set_update_mode(False)
         self.notebook.select(0)
+        self.mark_clean()
         if notify:
             messagebox.showinfo(
                 "Clear",
@@ -1608,7 +2105,7 @@ class SPFileGenerator:
         self.clear_inputs(notify=False)
         messagebox.showinfo("Deleted", "Deleted:\n\n" + "\n".join(targets))
 
-    def show_list_dialog(self, title, summary, rows):
+    def show_list_dialog(self, title, summary, rows, notes=None):
         """rows: list of (sp_name, status) tuples."""
         win = tk.Toplevel(self.root)
         win.title(title)
@@ -1620,6 +2117,12 @@ class SPFileGenerator:
             win, text=summary, font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT,
             justify="left", wraplength=520, anchor="w",
         ).pack(fill="x", padx=14, pady=(14, 6))
+
+        if notes:
+            nbox = make_code_box(win, height=6, wrap=tk.WORD)
+            nbox.pack(fill="x", padx=14, pady=(0, 6))
+            nbox.insert("1.0", "Warnings:\n" + "\n".join(notes))
+            nbox.configure(state="disabled")
 
         style = ttk.Style()
         style.configure(
@@ -1638,7 +2141,7 @@ class SPFileGenerator:
         tree.heading("name", text="SP Name", anchor="w")
         tree.heading("status", text="Status", anchor="w")
         tree.column("name", width=400, anchor="w")
-        tree.column("status", width=90, anchor="w", stretch=False)
+        tree.column("status", width=110, anchor="w", stretch=False)
 
         scroll = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -1686,17 +2189,16 @@ class SPFileGenerator:
         make_button(btns, "Copy", copy, COLOR_TEAL).pack(side="right", padx=(0, 8))
 
         # Center on the screen
-        w, h = 580, 460
+        w, h = 580, 460 + (170 if notes else 0)
         x = (win.winfo_screenwidth() - w) // 2
         y = (win.winfo_screenheight() - h) // 2
         win.geometry("{}x{}+{}+{}".format(w, h, x, y))
         win.grab_set()
 
     def verify_files(self):
-        """Check that every .sql file name matches the SP name inside it
-        (selected scripts and backup folders), plus the open tabs if SP Name is set.
-        Files ending with _old.sql are skipped (used for change tracking) and
-        only listed as a note in the final popup."""
+        """Check file names vs SP names, CREATE/ALTER usage, syntax sanity, orphan backups, unchanged SPs
+        and risky statements (selected scripts + Backup folders and the open tabs).
+        _old.sql files are skipped (change tracking) and only listed as a note."""
 
         scripts_tag = self.script_folder_var.get()
         output_dir = self.sit_folder_var.get().strip()
@@ -1707,9 +2209,9 @@ class SPFileGenerator:
             )
             return
 
-        # problems, checked, old_files, sp_names = [], 0, [], []
-        problems, checked, old_files = [], 0, []
+        problems, warnings, checked, old_files = [], [], 0, []
         names_by_tag = {scripts_tag: set(), "Backup": set()}
+        texts = {}
 
         for folder, tag in ((output_dir, scripts_tag), (os.path.join(output_dir, "Backup"), "Backup")):
             if not os.path.isdir(folder):
@@ -1717,26 +2219,28 @@ class SPFileGenerator:
             for name in sorted(os.listdir(folder)):
                 if not name.lower().endswith(".sql"):
                     continue
-                # Skip _old files used for backup / change tracking
                 if name.lower().endswith("_old.sql"):
                     old_files.append(tag + "\\" + name)
                     continue
                 checked += 1
                 names_by_tag[tag].add(name[:-4])
+                where = tag + "\\" + name
                 try:
                     content = read_sql(os.path.join(folder, name))
                 except Exception as ex:
-                    problems.append(tag + "\\" + name + ": could not read (" + str(ex) + ")")
+                    problems.append(where + ": could not read (" + str(ex) + ")")
                     continue
-                issue = name_problem(name[:-4], content, tag + "\\" + name)
-                if issue:
-                    problems.append(issue)
-                issue = action_problem(
-                    tag + "\\" + name, content, tag == "Backup",
-                    os.path.isfile(os.path.join(output_dir, "Backup", name)),
-                )
-                if issue:
-                    problems.append(issue)    
+                texts[(tag, name[:-4])] = content
+                for issue in (
+                    name_problem(name[:-4], content, where),
+                    action_problem(where, content, tag == "Backup",
+                                   os.path.isfile(os.path.join(output_dir, "Backup", name))),
+                ):
+                    if issue:
+                        problems.append(issue)
+                problems.extend(where + ": " + s for s in syntax_problems(content))
+                if tag == scripts_tag and name[:-4].lower() not in self.muted_sps:
+                    warnings.extend(where + ": " + s for s in risky_statements(content))
 
         sp_name = clean_sp_name(self.sp_name_var.get())
         if sp_name:
@@ -1744,15 +2248,33 @@ class SPFileGenerator:
             if not self.is_new_var.get():
                 tabs.append(("Backup SP tab", self.backup_text.get("1.0", "end-1c")))
             for label, text in tabs:
-                if text.strip():
-                    issue = name_problem(sp_name, text, label)
+                if not text.strip():
+                    continue
+                for issue in (
+                    name_problem(sp_name, text, label),
+                    action_problem(label, text, label.startswith("Backup"), not self.is_new_var.get()),
+                ):
                     if issue:
                         problems.append(issue)
-                    issue = action_problem(
-                        label, text, label.startswith("Backup"), not self.is_new_var.get()
-                    )
-                    if issue:
-                        problems.append(issue)
+                problems.extend(label + ": " + s for s in syntax_problems(text))
+                if label.startswith("Modified") and sp_name.lower() not in self.muted_sps:
+                    warnings.extend(label + ": " + s for s in risky_statements(text))
+
+        scripts_names, backup_names = names_by_tag[scripts_tag], names_by_tag["Backup"]
+        new_sps = sorted(scripts_names - backup_names, key=str.lower)
+        orphan_sps = sorted(backup_names - scripts_names, key=str.lower)
+        both = sorted(scripts_names & backup_names, key=str.lower)
+        unchanged_sps = [
+            n for n in both
+            if (scripts_tag, n) in texts and ("Backup", n) in texts
+            and normalize_sql(texts[(scripts_tag, n)]) == normalize_sql(texts[("Backup", n)])
+        ]
+        modified_sps = [n for n in both if n not in unchanged_sps]
+        warnings = (
+            ["Orphan backup (no script in " + scripts_tag + "): Backup\\" + n + ".sql" for n in orphan_sps]
+            + ["Unchanged (identical to Backup): " + n for n in unchanged_sps]
+            + warnings
+        )
 
         old_note = ""
         if old_files:
@@ -1764,35 +2286,28 @@ class SPFileGenerator:
         if problems:
             messagebox.showerror(
                 "Verification Failed",
-                "Scripts Folder: " + scripts_tag + "\n\nPossible wrong file copied:\n\n" + "\n".join(problems) + old_note,
+                "Scripts Folder: " + scripts_tag + "\n\nProblems found:\n\n" + "\n".join(problems)
+                + (("\n\nWarnings:\n" + "\n".join(warnings)) if warnings else "") + old_note,
             )
-        else:
-            new_sps = sorted(names_by_tag[scripts_tag] - names_by_tag["Backup"], key=str.lower)
-            modified_sps = sorted(names_by_tag["Backup"], key=str.lower)
-            rows = [(n, "New") for n in new_sps] + [(n, "Modified") for n in modified_sps]
+            return
 
-            summary = (
-                "Scripts Folder: " + scripts_tag + "\n"
-                + "All " + str(checked) + " SQL file(s) match their stored procedure names.\n"
-                + "New: " + str(len(new_sps))
-                + "    Modified: " + str(len(modified_sps))
-                + old_note
-            )
-            self.show_list_dialog("Verified - " + scripts_tag, summary, rows)
-            # if len(rows) > 10:
-            #     self.show_list_dialog(
-            #         "Verified",
-            #         "All " + str(checked) + " SQL file(s) match their stored procedure names."
-            #         + old_note,
-            #         rows,
-            #     )
-            # else:
-            #     messagebox.showinfo(
-            #         "Verified",
-            #         "All " + str(checked) + " SQL file(s) match their stored procedure names:\n\n"
-            #         + "\n".join(rows)
-            #         + old_note,
-            #     )
+        rows = (
+            [(n, "New") for n in new_sps]
+            + [(n, "Modified") for n in modified_sps]
+            + [(n, "Unchanged") for n in unchanged_sps]
+            + [(n, "Orphan Backup") for n in orphan_sps]
+        )
+        summary = (
+            "Scripts Folder: " + scripts_tag + "\n"
+            + "All " + str(checked) + " SQL file(s) match their stored procedure names.\n"
+            + "New: " + str(len(new_sps)) + "    Modified: " + str(len(modified_sps))
+            + "    Unchanged: " + str(len(unchanged_sps)) + "    Orphan backups: " + str(len(orphan_sps))
+            + old_note
+        )
+        self.show_list_dialog(
+            "Verified - " + scripts_tag + (" (with warnings)" if warnings else ""),
+            summary, rows, notes=warnings,
+        )
 
     def open_url_generator(self):
         win = tk.Toplevel(self.root)
@@ -2032,7 +2547,8 @@ class SPFileGenerator:
         self.sp_name_var.set(sp_name)
         self._opened_sp_path = modified_path
         self.set_update_mode(True)
-        self.save_settings()
+        self.mark_clean()
+        self.remember_sp(sp_name)   # also saves settings
         messagebox.showinfo("Success", "SQL file(s) saved:\n\n" + "\n".join(written))
         self.refresh_diff()
 
@@ -2189,6 +2705,7 @@ class SPFileGenerator:
             self._set_diff_text(self.diff_left, [])
             self._set_diff_text(self.diff_right, [])
             self._diff_display_to_full = []
+            self.diff_search.refresh(jump=False)
             return
 
         mode = self._diff_mode.get()
@@ -2230,6 +2747,7 @@ class SPFileGenerator:
         self._set_diff_text(self.diff_left, left_view)
         self._set_diff_text(self.diff_right, right_view)
         paint_inline(self.diff_left, self.diff_right, left_view, right_view)
+        self.diff_search.refresh(jump=False)
 
     def _diff_hunks(self):
         """Group consecutive changed rows into blocks: [(first_row, last_row), ...] in full-list indices."""
