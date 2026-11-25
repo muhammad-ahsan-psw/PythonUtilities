@@ -481,6 +481,18 @@ def move_rtm_clicked():
     #allow_any_rtm.set(False)
     messagebox.showinfo("Moved", f"RTM sheet moved to:\n\n{dest}")
 
+def beautify_json_clicked():
+    text = txt_json.get("1.0", tk.END)
+    try:
+        formatted = json.dumps(json.loads(text), indent=4, ensure_ascii=False)
+    except Exception as ex:
+        messagebox.showerror("Invalid JSON", str(ex))
+        return
+    txt_json.edit_separator()
+    txt_json.delete("1.0", tk.END)
+    txt_json.insert("1.0", formatted)
+    txt_json.edit_separator()
+
 def generate_clicked():
     global selected_crf_folder
     text = txt_json.get("1.0", tk.END)
@@ -696,7 +708,13 @@ if __name__ == "__main__":
     ).pack(side="left")
 
     # ---------- JSON input ----------
-    make_field_label(body, "JSON Input").pack(fill="x", pady=(0, 4))
+    json_header = tk.Frame(body, bg=COLOR_CARD)
+    json_header.pack(fill="x", pady=(0, 4))
+    make_field_label(json_header, "JSON Input").pack(side="left")
+    make_button(
+        json_header, "Beautify", beautify_json_clicked, COLOR_TEAL,
+        font_size=9, bold=True, pady=3, padx=10
+    ).pack(side="right")
 
     txt_json = ScrolledText(
         body,
