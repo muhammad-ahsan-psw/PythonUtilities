@@ -1443,6 +1443,77 @@ class SPFileGenerator:
         name = clean_sp_name(self.sp_name_var.get()) or extract_sp_name(modified) or "Current SP"
         CompareWindow(self, [(name, backup, modified)], fullscreen=True, close_on_exit=True)
 
+    def copy_scripts_to(self):
+        """Copy every file from the current Scripts Folder (and optionally its Backup) into another Scripts Folder of the same CRF."""
+        src = self.sit_folder_var.get().strip()
+        if not src or not os.path.isdir(src) or os.path.basename(src) not in SCRIPT_FOLDERS:
+            messagebox.showwarning(
+                "Source Folder Required",
+                "Select or find the CRF Scripts folder (SIT/Dev/QA/Staging) first.",
+            )
+            return
+
+        crf_folder = os.path.dirname(src)
+        src_name = os.path.basename(src)
+        target_var = tk.StringVar(value=next(f for f in SCRIPT_FOLDERS if f != src_name))
+        backup_var = tk.BooleanVar(value=True)
+
+        win = tk.Toplevel(self.root)
+        win.title("Copy Scripts To")
+        win.configure(bg=COLOR_CARD)
+        win.transient(self.root)
+        win.resizable(False, False)
+
+        tk.Label(win, text="Copy all files from  " + src_name + "  to:", font=(FONT, 10, "bold"),
+                 bg=COLOR_CARD, fg=COLOR_TEXT).pack(anchor="w", padx=16, pady=(16, 8))
+        row = tk.Frame(win, bg=COLOR_CARD)
+        row.pack(anchor="w", padx=16)
+        for i, name in enumerate(f for f in SCRIPT_FOLDERS if f != src_name):
+            make_chip(row, name, target_var, name).pack(side="left", padx=(0 if i == 0 else 6, 0))
+        make_check(win, "Include Backup folder", backup_var).pack(anchor="w", padx=16, pady=(12, 0))
+
+        def do_copy():
+            dst = os.path.join(crf_folder, target_var.get())
+            pairs = []
+            for dirpath, _dirs, files in os.walk(src):
+                rel = os.path.relpath(dirpath, src)
+                if not backup_var.get() and rel.split(os.sep)[0] == "Backup":
+                    continue
+                for f in files:
+                    pairs.append((os.path.join(dirpath, f), os.path.normpath(os.path.join(dst, rel, f))))
+            if not pairs:
+                messagebox.showinfo("Copy Scripts", "No files to copy.", parent=win)
+                return
+            clashes = [d for _s, d in pairs if os.path.exists(d)]
+            if clashes and not messagebox.askyesno(
+                "Overwrite Files",
+                str(len(clashes)) + " file(s) already exist in " + target_var.get()
+                + " and will be overwritten.\n\nContinue?",
+                icon="warning", parent=win,
+            ):
+                return
+            try:
+                for s, d in pairs:
+                    os.makedirs(os.path.dirname(d), exist_ok=True)
+                    shutil.copy2(s, d)
+            except OSError as ex:
+                messagebox.showerror("Copy Failed", str(ex), parent=win)
+                return
+            win.destroy()
+            messagebox.showinfo(
+                "Copied",
+                str(len(pairs)) + " file(s) copied from " + src_name + " to " + target_var.get() + ".",
+            )
+
+        btns = tk.Frame(win, bg=COLOR_CARD)
+        btns.pack(fill="x", padx=16, pady=16)
+        make_button(btns, "Copy", do_copy, COLOR_GREEN, bold=True).pack(side="right")
+        make_button(btns, "Cancel", win.destroy, COLOR_ACCENT).pack(side="right", padx=(0, 8))
+
+        win.update_idletasks()
+        win.geometry("+%d+%d" % (self.root.winfo_rootx() + 200, self.root.winfo_rooty() + 200))
+        win.grab_set()
+
     def open_compare_files(self):
         output_dir = self.sit_folder_var.get().strip()
         if not output_dir or not os.path.isdir(output_dir):
@@ -1575,6 +1646,8 @@ class SPFileGenerator:
 
         for i, name in enumerate(SCRIPT_FOLDERS):
             make_chip(folder_row, name, self.script_folder_var, name, self.on_script_folder_change).pack(side="left", padx=(0 if i == 0 else 6, 0))
+
+        make_button(folder_row, "Copy To…", self.copy_scripts_to, COLOR_PURPLE, pady=4, padx=10, font_size=9).pack(side="left", padx=(14, 0))
 
         note = (
             "Enter the SP name and click Open SP Files: the modified script is read from the selected Scripts Folder (Dev/SIT/QA/Staging) and "
