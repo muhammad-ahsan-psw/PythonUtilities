@@ -7,6 +7,7 @@ from datetime import datetime
 from tkinter import filedialog, messagebox
 
 CONFIG_FILE = "config.txt"
+CRF_EXTENSIONS = (".pdf", ".docx")
 
 SEPARATOR = "-------------------------------------------------------------------------------------------------------------------------------------------------------------------------"
 
@@ -151,28 +152,121 @@ def save_config(parent_dir=None, last_folder=None):
 #               BUTTON ACTIONS
 # ============================================================
 
-def copy_crf_file(folder_name, dest_folder):
-    """Look for a CRF PDF in Downloads matching folder_name and copy it to dest_folder.
-    Returns True if a file was copied, False otherwise."""
+def find_crf_files(folder_name):
+    """Return PDF/DOCX files in Downloads starting with folder_name, newest first."""
     downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
     if not os.path.isdir(downloads_dir):
-        return False
+        return []
 
-    pattern = os.path.join(downloads_dir, f"{folder_name}*.pdf")
-    matches = glob.glob(pattern)
+    found = {}
+    for ext in CRF_EXTENSIONS:
+        pattern = os.path.join(downloads_dir, f"{glob.escape(folder_name)}*{ext}")
+        for path in glob.glob(pattern):
+            # Skip Word's temporary lock files (~$xxx.docx)
+            if os.path.basename(path).startswith("~$"):
+                continue
+            found[os.path.normcase(path)] = path
 
-    if not matches:
-        return False
+    return sorted(found.values(), key=os.path.getmtime, reverse=True)
 
-    # If multiple matches, take the most recently modified one
-    src_file = max(matches, key=os.path.getmtime)
-    dest_file = os.path.join(dest_folder, os.path.basename(src_file))
 
-    try:
-        shutil.copy2(src_file, dest_file)
-        return True
-    except Exception:
-        return False
+def choose_files_dialog(files):
+    """Popup with a checkbox per file. Returns the list of chosen paths, or None if cancelled."""
+    dlg = tk.Toplevel(root)
+    dlg.title("Select Files to Copy")
+    dlg.configure(bg=COLOR_BG)
+    dlg.transient(root)
+    dlg.grab_set()
+    dlg.resizable(False, False)
+
+    card = make_card(dlg, f"{len(files)} matching files found in Downloads")
+    card.pack(fill="both", expand=True, padx=14, pady=14)
+
+    body = tk.Frame(card, bg=COLOR_CARD)
+    body.pack(fill="both", expand=True, padx=20, pady=16)
+
+    result = {"files": None}
+    file_vars = []
+    select_all_var = tk.BooleanVar(value=True)
+
+    def sync_select_all():
+        select_all_var.set(all(v.get() for v, _ in file_vars))
+
+    def toggle_all():
+        state = select_all_var.get()
+        for v, _ in file_vars:
+            v.set(state)
+
+    def chk(parent, text, var, command):
+        return tk.Checkbutton(
+            parent, text=text, variable=var, command=command,
+            font=(FONT, 10), bg=COLOR_CARD, fg=COLOR_TEXT,
+            activebackground=COLOR_CARD, activeforeground=COLOR_TEXT,
+            selectcolor="#ffffff", anchor="w", cursor="hand2",
+        )
+
+    chk(body, "Select All", select_all_var, toggle_all).pack(fill="x", pady=(0, 6))
+    tk.Frame(body, bg=COLOR_BORDER, height=1).pack(fill="x", pady=(0, 6))
+
+    for path in files:
+        modified = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M")
+        var = tk.BooleanVar(value=True)
+        file_vars.append((var, path))
+        chk(body, f"{os.path.basename(path)}   ({modified})", var, sync_select_all).pack(fill="x", pady=1)
+
+    def on_copy_selected():
+        chosen = [p for v, p in file_vars if v.get()]
+        if not chosen:
+            messagebox.showwarning("Nothing Selected", "Tick at least one file.", parent=dlg)
+            return
+        result["files"] = chosen
+        dlg.destroy()
+
+    def on_copy_all():
+        result["files"] = list(files)
+        dlg.destroy()
+
+    btn_row = tk.Frame(body, bg=COLOR_CARD)
+    btn_row.pack(fill="x", pady=(16, 0))
+
+    make_button(btn_row, "Copy All", on_copy_all, COLOR_GREEN, bold=True).pack(
+        side="left", expand=True, fill="x", padx=(0, 6))
+    make_button(btn_row, "Copy Selected", on_copy_selected, COLOR_ACCENT, bold=True).pack(
+        side="left", expand=True, fill="x", padx=6)
+    make_button(btn_row, "Cancel", dlg.destroy, COLOR_MUTED, bold=True).pack(
+        side="left", expand=True, fill="x", padx=(6, 0))
+
+    # Center over the main window
+    dlg.update_idletasks()
+    x = root.winfo_x() + (root.winfo_width() - dlg.winfo_width()) // 2
+    y = root.winfo_y() + (root.winfo_height() - dlg.winfo_height()) // 2
+    dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+    root.wait_window(dlg)
+    return result["files"]
+
+
+def copy_crf_files(folder_name, dest_folder):
+    """Copy matching CRF PDF/DOCX files from Downloads into dest_folder.
+    One match is copied directly; several matches open the picker popup.
+    Returns a list of copied file names ([] if none found), or None if the user cancelled."""
+    files = find_crf_files(folder_name)
+    if not files:
+        return []
+
+    if len(files) > 1:
+        files = choose_files_dialog(files)
+        if not files:
+            return None
+
+    copied = []
+    for src in files:
+        try:
+            shutil.copy2(src, os.path.join(dest_folder, os.path.basename(src)))
+            copied.append(os.path.basename(src))
+        except Exception:
+            pass
+    return copied
 
 
 def choose_directory():
@@ -279,12 +373,12 @@ def check_and_create():
         # Save config (base parent dir + this newly created folder as the "last folder")
         save_config(parent_dir=parent_dir, last_folder=main_folder)
 
-        # Try to copy matching CRF PDF from Downloads
-        file_moved = copy_crf_file(folder_name, main_folder)
+        # Try to copy matching CRF files (PDF / DOCX) from Downloads
+        copied = copy_crf_files(folder_name, main_folder)
 
         success_msg = f"Folder structure and SQL files created at:\n{main_folder}"
-        if file_moved:
-            success_msg += "\n\nCRF file copied as well."
+        if copied:
+            success_msg += "\n\nCRF file(s) copied:\n" + "\n".join(copied)
 
         messagebox.showinfo("Success", success_msg)
 
@@ -313,8 +407,8 @@ def open_folder():
         save_config(last_folder=folder_path)
         os.startfile(folder_path)
 
-def copy_crf_pdf_now():
-    """Manually copy a matching CRF PDF from Downloads into the last created folder
+def copy_crf_files_now():
+    """Manually copy matching CRF PDF/DOCX files from Downloads into the last created folder
     (or let the user choose a folder)."""
     _, last_folder = load_config()
 
@@ -322,27 +416,30 @@ def copy_crf_pdf_now():
 
     if last_folder and os.path.isdir(last_folder):
         ask = messagebox.askyesno(
-            "Copy CRF PDF",
-            f"Copy matching PDF into the last created folder?\n\n{last_folder}"
+            "Copy CRF Files",
+            f"Copy matching files into the last created folder?\n\n{last_folder}"
         )
         if ask:
             target_folder = last_folder
 
     if not target_folder:
-        target_folder = filedialog.askdirectory(title="Select CRF Folder to copy PDF into")
+        target_folder = filedialog.askdirectory(title="Select CRF Folder to copy files into")
         if not target_folder:
             return  # user cancelled
 
     folder_name = os.path.basename(target_folder)
+    copied = copy_crf_files(folder_name, target_folder)
 
-    if copy_crf_file(folder_name, target_folder):
-        messagebox.showinfo("Success", f"CRF PDF copied into:\n{target_folder}")
-        # Remember this folder as the last one
+    if copied is None:
+        return  # cancelled in the picker
+
+    if copied:
+        messagebox.showinfo("Success", f"Copied into:\n{target_folder}\n\n" + "\n".join(copied))
         save_config(last_folder=target_folder)
     else:
         messagebox.showwarning(
             "Not Found",
-            f"No matching PDF found in Downloads for:\n\"{folder_name}*.pdf\""
+            f"No matching PDF or Word file found in Downloads for:\n\"{folder_name}*\""
         )
 
 # ============================================================
@@ -410,7 +507,7 @@ open_button = make_button(
 open_button.pack(side="left", expand=True, fill="x", padx=6)
 
 copy_button = make_button(
-    actions, "Copy CRF PDF", copy_crf_pdf_now, COLOR_ACCENT,
+    actions, "Copy CRF Files", copy_crf_files_now, COLOR_ACCENT,
     font_size=10, bold=True, pady=9
 )
 copy_button.pack(side="left", expand=True, fill="x", padx=(6, 0))
@@ -418,7 +515,7 @@ copy_button.pack(side="left", expand=True, fill="x", padx=(6, 0))
 # --- Footer tip pinned to the bottom ---
 hint_label = tk.Label(
     form,
-    text="Creates Dev Scripts, SIT Scripts and the Queries files. A matching CRF PDF in Downloads is copied in.",
+    text="Creates Dev Scripts, SIT Scripts and the Queries files. Matching CRF PDF/DOCX files in Downloads are copied in.",
     font=(FONT, 9),
     bg="#f1f5f9",
     fg=COLOR_MUTED,
