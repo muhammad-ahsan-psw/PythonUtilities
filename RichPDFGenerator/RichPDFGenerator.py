@@ -20,7 +20,12 @@ from PySide6.QtGui import (
     QTextLength, 
     QTextTable,
     QTextOption,
-    QImage
+    QImage,
+    QBrush,
+    QColor,
+    QIcon,
+    QPainter,
+    QPixmap
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -42,7 +47,10 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QAbstractItemView,
-    QFrame
+    QFrame,
+    QColorDialog,
+    QMenu,
+    QToolButton
 )
 from PySide6.QtPrintSupport import QPrinter
 
@@ -50,6 +58,13 @@ from PySide6.QtPrintSupport import QPrinter
 APP_TITLE = "CRF PDF Generator"
 CRF_PATTERN = re.compile(r"\bECRF-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b", re.IGNORECASE)
 CRF_ROOT = Path(r"D:\Documents\CRFs")
+FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72]
+COLOR_CHOICES = [
+    ("Black", "#000000"), ("Red", "#ff0000"), ("Dark Red", "#c00000"),
+    ("Orange", "#ffc000"), ("Yellow", "#ffff00"), ("Green", "#00b050"),
+    ("Light Blue", "#00b0f0"), ("Blue", "#0070c0"), ("Purple", "#7030a0"),
+    ("White", "#ffffff"),
+]
 
 # ============================================================
 #               THEME (matches Live Issue Folder tool)
@@ -119,6 +134,7 @@ QToolBar {{
 QToolButton {{ background: transparent; border: none; padding: 5px 10px; }}
 QToolButton:hover {{ background: #e5e9f0; }}
 QToolButton:checked {{ background: #dbeafe; color: {COLOR_ACCENT}; }}
+QToolButton[popupMode="1"], QToolButton[popupMode="2"] {{ padding-right: 16px; }}
 QPushButton {{ background: {COLOR_ACCENT}; color: white; border: none; padding: 8px 16px; }}
 QPushButton:hover {{ background: {darken(COLOR_ACCENT)}; }}
 QPushButton:disabled {{ background: #9ca3af; }}
@@ -287,6 +303,8 @@ class RichTextEditor(QTextEdit):
                     continue                      # let cellpadding apply
                 if re.match(r"^font-weight\s*:\s*(400|normal)$", d, re.IGNORECASE):
                     continue                      # lets <b> win
+                if re.match(r"^color\s*:\s*(white|#fff(?:fff)?|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))$", d, re.IGNORECASE):
+                    d = "color:#000000"          # white text is invisible on the white PDF
                 if re.match(r"^margin\s*:\s*0(px)?$", d, re.IGNORECASE):
                     d = "margin-top:0px; margin-bottom:10px"
                 # Drop ALL border-related declarations here — Qt mishandles
@@ -301,6 +319,7 @@ class RichTextEditor(QTextEdit):
             return f'style="{"; ".join(declarations)}"'
 
         html = re.sub(r'style="([^"]*)"', clean_style, html, flags=re.IGNORECASE)
+        html = re.sub(r'(<font\b[^>]*\scolor=")(?:white|#fff(?:fff)?)(")', r'\1#000000\2', html, flags=re.IGNORECASE)
 
         html = re.sub(r'\swidth="\d+(\.\d+)?(px)?"', "", html, flags=re.IGNORECASE)
         html = re.sub(r'\sheight="\d+(\.\d+)?(px)?"', "", html, flags=re.IGNORECASE)
@@ -506,6 +525,9 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(underline)
 
         self.toolbar.addSeparator()
+        self.setup_font_tools()
+
+        self.toolbar.addSeparator()
 
         normal = QAction("Normal", self)
         normal.triggered.connect(lambda: self.set_font_size(11))
@@ -561,6 +583,161 @@ class MainWindow(QMainWindow):
 
         cursor.mergeCharFormat(fmt)
         self.editor.setTextCursor(cursor)
+
+    def setup_font_tools(self):
+        up = QAction("A▲", self)
+        up.setToolTip("Increase Font Size")
+        up.triggered.connect(lambda: self.step_font_size(1))
+        self.toolbar.addAction(up)
+
+        down = QAction("A▼", self)
+        down.setToolTip("Decrease Font Size")
+        down.triggered.connect(lambda: self.step_font_size(-1))
+        self.toolbar.addAction(down)
+
+        case_btn = QToolButton()
+        case_btn.setText("Aa")
+        case_btn.setToolTip("Change Case")
+        case_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(case_btn)
+        for label, mode in (
+            ("Sentence case", "sentence"), ("lowercase", "lower"), ("UPPERCASE", "upper"),
+            ("Capitalize Each Word", "title"), ("tOGGLE cASE", "toggle"),
+        ):
+            act = menu.addAction(label)
+            act.triggered.connect(lambda _=False, m=mode: self.change_case(m))
+        case_btn.setMenu(menu)
+        self.toolbar.addWidget(case_btn)
+
+        clear = QAction("Clear Format", self)
+        clear.setToolTip("Clear All Formatting")
+        clear.triggered.connect(self.clear_formatting)
+        self.toolbar.addAction(clear)
+
+        self.add_color_tool("ab", "Text Highlight Color", "#ffff00", self.apply_highlight, allow_none=True)
+        self.add_color_tool("A", "Font Color", "#ff0000", self.apply_font_color)
+
+    @staticmethod
+    def color_icon(letter, color):
+        pm = QPixmap(18, 18)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setFont(QFont(FONT, 9, QFont.Weight.Bold))
+        p.setPen(QColor(COLOR_TEXT))
+        p.drawText(pm.rect().adjusted(0, 0, 0, -4), Qt.AlignmentFlag.AlignCenter, letter)
+        p.fillRect(1, 14, 16, 3, color)
+        p.end()
+        return QIcon(pm)
+
+    def add_color_tool(self, letter, tip, default, apply, allow_none=False):
+        """Split button: click applies the last colour, the arrow opens the palette."""
+        state = {"color": QColor(default)}
+        btn = QToolButton()
+        btn.setToolTip(tip)
+        btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        btn.setIcon(self.color_icon(letter, state["color"]))
+        menu = QMenu(btn)
+
+        def pick(color):
+            state["color"] = color
+            btn.setIcon(self.color_icon(letter, color))
+            apply(color)
+
+        for name, hex_value in COLOR_CHOICES:
+            swatch = QPixmap(14, 14)
+            swatch.fill(QColor(hex_value))
+            act = QAction(QIcon(swatch), name, menu)
+            act.triggered.connect(lambda _=False, h=hex_value: pick(QColor(h)))
+            menu.addAction(act)
+
+        menu.addSeparator()
+        more = QAction("More Colors...", menu)
+
+        def more_colors():
+            color = QColorDialog.getColor(state["color"], self)
+            if color.isValid():
+                pick(color)
+
+        more.triggered.connect(more_colors)
+        menu.addAction(more)
+
+        if allow_none:
+            none = QAction("No Color", menu)
+            none.triggered.connect(lambda: apply(None))
+            menu.addAction(none)
+
+        btn.setMenu(menu)
+        btn.clicked.connect(lambda: apply(state["color"]))
+        self.toolbar.addWidget(btn)
+
+    def apply_font_color(self, color):
+        fmt = QTextCharFormat()
+        fmt.setForeground(QBrush(color))
+        self.merge_format(fmt)
+
+    def apply_highlight(self, color):
+        fmt = QTextCharFormat()
+        fmt.setBackground(QBrush(color) if color else QBrush(Qt.BrushStyle.NoBrush))
+        self.merge_format(fmt)
+
+    def step_font_size(self, direction):
+        size = self.editor.currentCharFormat().fontPointSize() or 11
+        if direction > 0:
+            new = next((s for s in FONT_SIZES if s > size), FONT_SIZES[-1])
+        else:
+            new = next((s for s in reversed(FONT_SIZES) if s < size), FONT_SIZES[0])
+        self.set_font_size(new)
+
+    def clear_formatting(self):
+        fmt = QTextCharFormat()
+        fmt.setFontWeight(QFont.Weight.Normal)
+        fmt.setFontItalic(False)
+        fmt.setFontUnderline(False)
+        fmt.setFontStrikeOut(False)
+        fmt.setFontPointSize(11)
+        fmt.setForeground(QBrush(QColor("#000000")))
+        fmt.setBackground(QBrush(Qt.BrushStyle.NoBrush))
+        self.merge_format(fmt)
+
+    @staticmethod
+    def apply_case(text, mode):
+        if mode == "upper":
+            return text.upper()
+        if mode == "lower":
+            return text.lower()
+        if mode == "toggle":
+            return text.swapcase()
+        if mode == "title":
+            return re.sub(r"[^\W_]+", lambda m: m.group(0)[0].upper() + m.group(0)[1:], text)
+        return re.sub(r"(^\s*|[.!?]\s+|\u2029\s*)([^\W\d_])",
+                      lambda m: m.group(1) + m.group(2).upper(), text.lower())
+
+    def change_case(self, mode):
+        """Change case in place, keeping each character's own formatting (and images/tables)."""
+        cursor = self.editor.textCursor()
+        if not cursor.hasSelection():
+            cursor.select(QTextCursor.SelectionType.WordUnderCursor)
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        doc = self.editor.document()
+        text = "".join(doc.characterAt(p) for p in range(start, end))
+        new = self.apply_case(text, mode)
+        if len(new) != len(text):
+            return
+
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        for i, (old_c, new_c) in enumerate(zip(text, new)):
+            if old_c == new_c:
+                continue
+            edit.setPosition(start + i)
+            edit.setPosition(start + i + 1, QTextCursor.MoveMode.KeepAnchor)
+            edit.insertText(new_c, edit.charFormat())
+        edit.endEditBlock()
+
+        sel = self.editor.textCursor()
+        sel.setPosition(start)
+        sel.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self.editor.setTextCursor(sel)    
 
     def toggle_bold(self):
         fmt = QTextCharFormat()
