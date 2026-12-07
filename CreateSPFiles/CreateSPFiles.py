@@ -9,6 +9,7 @@ from tkinter.scrolledtext import ScrolledText
 import shutil
 import subprocess
 import tempfile
+import filecmp
 
 CRF_ROOT = r"D:\Documents\CRFs"
 
@@ -149,7 +150,7 @@ def make_chip(parent, text, variable, value=None, command=None):
 
 class ModernCheck(tk.Frame):
     """Rounded checkbox like the reference image."""
-    S = 22
+    S = 18
 
     def __init__(self, parent, text, variable, command=None, fg=COLOR_TEXT):
         super().__init__(parent, bg=COLOR_CARD, cursor="hand2")
@@ -182,13 +183,12 @@ class ModernCheck(tk.Frame):
         on = bool(self.variable.get())
         fill = COLOR_CHECK if on else "#ffffff"
         outline = COLOR_CHECK if on else ("#a5b4fc" if self.hover else "#d5d9e6")
-        x1, y1, x2, y2, r = 2, 2, s - 2, s - 2, 6
+        x1, y1, x2, y2, r = 2, 2, s - 2, s - 2, 5
         pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
                x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
         c.create_polygon(pts, smooth=True, fill=fill, outline=outline, width=2)
         if on:
-            c.create_line(6, 11.5, 9.5, 15, 16, 7.5, fill="white", width=2.5,
-                          capstyle="round", joinstyle="round")
+            c.create_line(s * 0.28, s * 0.52, s * 0.43, s * 0.67, s * 0.73, s * 0.33, fill="white", width=2, capstyle="round", joinstyle="round")
 
 def make_code_box(parent, **kwargs):
     box = ScrolledText(
@@ -574,6 +574,14 @@ def find_sp_elsewhere(crf_root, sp_name):
         pass
     return [(c, s) for _t, c, s in sorted(hits, reverse=True)]
 
+def list_sql(folder):
+    """{file name: full path} of the .sql files directly inside folder (_old.sql skipped)."""
+    if not os.path.isdir(folder):
+        return {}
+    return {n: os.path.join(folder, n) for n in os.listdir(folder)
+            if n.lower().endswith(".sql") and not n.lower().endswith("_old.sql")
+            and os.path.isfile(os.path.join(folder, n))}
+
 def name_problem(expected, sql_text, label):
     """Return a message if the SP name inside sql_text differs from expected."""
     found = extract_sp_name(sql_text)
@@ -937,8 +945,10 @@ class CompareWindow(tk.Toplevel):
     items: list of (name, old_text, new_text). Not transient on purpose, so the
     window keeps its own minimize / maximize buttons."""
 
-    def __init__(self, app, items, start=0, fullscreen=False, close_on_exit=False):
+    def __init__(self, app, items, start=0, fullscreen=False, close_on_exit=False,
+                titles=("Backup (old)", "Modified (new)")):
         super().__init__(app.root)
+        self.titles = titles
         self.app = app                      # shares the Diffs / Context settings with the main window
         self.close_on_exit = close_on_exit  # True -> leaving full screen closes this window
         self.items = items
@@ -1046,8 +1056,8 @@ class CompareWindow(tk.Toplevel):
         panes.columnconfigure(1, weight=1)
         panes.rowconfigure(1, weight=1)
 
-        make_field_label(panes, "Backup (old)").grid(row=0, column=0, sticky="w", pady=(0, 4))
-        make_field_label(panes, "Modified (new)").grid(row=0, column=1, sticky="w", padx=(8, 0), pady=(0, 4))
+        make_field_label(panes, self.titles[0]).grid(row=0, column=0, sticky="w", pady=(0, 4))
+        make_field_label(panes, self.titles[1]).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=(0, 4))
 
         self.left = self._make_text(panes)
         self.left.grid(row=1, column=0, sticky="nsew", padx=(0, 4))
@@ -1134,9 +1144,14 @@ class CompareWindow(tk.Toplevel):
             self._xsyncing = False
 
     def on_escape(self, event):
-        """Esc twice within 0.8s exits; a single Esc does nothing."""
+        """Not full screen: Esc closes. Full screen: Esc twice within 0.8s exits."""
+        if not self.attributes("-fullscreen"):
+            self.destroy()
+            return
         if event.time - self._last_esc <= 800:
             self.set_fullscreen(False)
+            self._last_esc = -10**9
+            return
         self._last_esc = event.time
 
     def toggle_fullscreen(self, _event=None):
@@ -1443,8 +1458,46 @@ class SPFileGenerator:
         name = clean_sp_name(self.sp_name_var.get()) or extract_sp_name(modified) or "Current SP"
         CompareWindow(self, [(name, backup, modified)], fullscreen=True, close_on_exit=True)
 
+    def _scripts_plan(self, src, dst, with_backup):
+        """[(src_file, dst_file)] for every file under src (Backup subfolder optional)."""
+        pairs = []
+        for dirpath, _dirs, files in os.walk(src):
+            rel = os.path.relpath(dirpath, src)
+            if not with_backup and rel.split(os.sep)[0] == "Backup":
+                continue
+            for f in files:
+                pairs.append((os.path.join(dirpath, f), os.path.normpath(os.path.join(dst, rel, f))))
+        return pairs
+
+    def compare_script_folders(self, src, dst):
+        """Compare two Scripts folders: dst (e.g. SIT) is 'old' on the left, src (e.g. Dev) is 'new' on the right."""
+        a, b = list_sql(src), list_sql(dst)
+        src_name, dst_name = os.path.basename(src), os.path.basename(dst)
+        diff, only_src, only_dst, same = [], [], [], []
+        try:
+            for name in sorted(set(a) | set(b), key=str.lower):
+                new = read_sql(a[name]) if name in a else ""
+                old = read_sql(b[name]) if name in b else ""
+                label = name[:-4]
+                if name not in b:
+                    only_src.append((label + "  [only in " + src_name + "]", old, new))
+                elif name not in a:
+                    only_dst.append((label + "  [only in " + dst_name + "]", old, new))
+                elif normalize_sql(old) == normalize_sql(new):
+                    same.append((label, old, new))
+                else:
+                    diff.append((label, old, new))
+        except Exception as ex:
+            messagebox.showerror("Read Failed", str(ex))
+            return
+        items = diff + only_src + only_dst + same      # changed first, identical last
+        if not items:
+            messagebox.showinfo("Compare Scripts", "No SQL files found in either folder.")
+            return
+        CompareWindow(self, items, 0, titles=(dst_name, src_name))
+
     def copy_scripts_to(self):
-        """Copy every file from the current Scripts Folder (and optionally its Backup) into another Scripts Folder of the same CRF."""
+        """Copy every file from the current Scripts Folder (optionally with Backup) into another Scripts Folder of the same CRF."""
         src = self.sit_folder_var.get().strip()
         if not src or not os.path.isdir(src) or os.path.basename(src) not in SCRIPT_FOLDERS:
             messagebox.showwarning(
@@ -1455,40 +1508,68 @@ class SPFileGenerator:
 
         crf_folder = os.path.dirname(src)
         src_name = os.path.basename(src)
-        target_var = tk.StringVar(value=next(f for f in SCRIPT_FOLDERS if f != src_name))
+        others = [f for f in SCRIPT_FOLDERS if f != src_name]
+        target_var = tk.StringVar(value=others[0])
         backup_var = tk.BooleanVar(value=True)
 
         win = tk.Toplevel(self.root)
         win.title("Copy Scripts To")
-        win.configure(bg=COLOR_CARD)
+        win.configure(bg=COLOR_BG)
         win.transient(self.root)
         win.resizable(False, False)
+        win.bind("<Escape>", lambda _e: win.destroy())
 
-        tk.Label(win, text="Copy all files from  " + src_name + "  to:", font=(FONT, 10, "bold"),
-                 bg=COLOR_CARD, fg=COLOR_TEXT).pack(anchor="w", padx=16, pady=(16, 8))
-        row = tk.Frame(win, bg=COLOR_CARD)
-        row.pack(anchor="w", padx=16)
-        for i, name in enumerate(f for f in SCRIPT_FOLDERS if f != src_name):
-            make_chip(row, name, target_var, name).pack(side="left", padx=(0 if i == 0 else 6, 0))
-        make_check(win, "Include Backup folder", backup_var).pack(anchor="w", padx=16, pady=(12, 0))
+        card = make_card(win, "Copy Scripts To")
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        body = tk.Frame(card, bg=COLOR_CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+
+        tk.Label(body, text=os.path.basename(crf_folder), font=(FONT, 9), bg=COLOR_CARD,
+                 fg=COLOR_MUTED, anchor="w").pack(fill="x")
+
+        flow = tk.Frame(body, bg=COLOR_CARD)
+        flow.pack(fill="x", pady=(10, 0))
+        tk.Label(flow, text=src_name, font=(FONT, 9, "bold"), bg="#f1f5f9", fg=COLOR_TEXT,
+                 padx=14, pady=6, highlightthickness=1, highlightbackground=COLOR_BORDER).pack(side="left")
+        tk.Label(flow, text="→", font=(FONT, 14), bg=COLOR_CARD, fg=COLOR_MUTED).pack(side="left", padx=10)
+        for i, name in enumerate(others):
+            make_chip(flow, name, target_var, name).pack(side="left", padx=(0 if i == 0 else 6, 0))
+
+        make_check(body, "Include Backup folder", backup_var).pack(anchor="w", pady=(14, 0))
+
+        info = tk.Label(body, justify="left", anchor="w", font=(FONT, 9), bg="#f1f5f9",
+                        fg=COLOR_MUTED, padx=10, pady=8, wraplength=460)
+        info.pack(fill="x", pady=(14, 0))
+
+        def refresh(*_):
+            target = target_var.get()
+            dst = os.path.join(crf_folder, target)
+            pairs = self._scripts_plan(src, dst, backup_var.get())
+            new = sum(not os.path.exists(d) for _s, d in pairs)
+            same = sum(os.path.isfile(d) and filecmp.cmp(s, d, shallow=False) for s, d in pairs)
+            a, b = list_sql(src), list_sql(dst)
+            info.config(text=(
+                "Copy: %d file(s) - %d new, %d will be overwritten, %d already identical\n"
+                "Compare: %d common SQL file(s), %d only in %s, %d only in %s"
+                % (len(pairs), new, len(pairs) - new - same, same,
+                   len(set(a) & set(b)), len(set(a) - set(b)), src_name, len(set(b) - set(a)), target)
+            ))
+
+        target_var.trace_add("write", refresh)
+        backup_var.trace_add("write", refresh)
+        refresh()
 
         def do_copy():
-            dst = os.path.join(crf_folder, target_var.get())
-            pairs = []
-            for dirpath, _dirs, files in os.walk(src):
-                rel = os.path.relpath(dirpath, src)
-                if not backup_var.get() and rel.split(os.sep)[0] == "Backup":
-                    continue
-                for f in files:
-                    pairs.append((os.path.join(dirpath, f), os.path.normpath(os.path.join(dst, rel, f))))
+            target = target_var.get()
+            dst = os.path.join(crf_folder, target)
+            pairs = self._scripts_plan(src, dst, backup_var.get())
             if not pairs:
                 messagebox.showinfo("Copy Scripts", "No files to copy.", parent=win)
                 return
-            clashes = [d for _s, d in pairs if os.path.exists(d)]
+            clashes = [d for s, d in pairs if os.path.isfile(d) and not filecmp.cmp(s, d, shallow=False)]
             if clashes and not messagebox.askyesno(
                 "Overwrite Files",
-                str(len(clashes)) + " file(s) already exist in " + target_var.get()
-                + " and will be overwritten.\n\nContinue?",
+                str(len(clashes)) + " file(s) in " + target + " differ and will be overwritten.\n\nContinue?",
                 icon="warning", parent=win,
             ):
                 return
@@ -1500,19 +1581,29 @@ class SPFileGenerator:
                 messagebox.showerror("Copy Failed", str(ex), parent=win)
                 return
             win.destroy()
-            messagebox.showinfo(
-                "Copied",
-                str(len(pairs)) + " file(s) copied from " + src_name + " to " + target_var.get() + ".",
-            )
+            messagebox.showinfo("Copied", str(len(pairs)) + " file(s) copied from " + src_name + " to " + target + ".")
 
-        btns = tk.Frame(win, bg=COLOR_CARD)
-        btns.pack(fill="x", padx=16, pady=16)
+        def do_compare():
+            dst = os.path.join(crf_folder, target_var.get())
+            if not os.path.isdir(dst):
+                messagebox.showwarning("Compare Scripts", target_var.get() + " folder does not exist yet.", parent=win)
+                return
+            win.destroy()
+            self.compare_script_folders(src, dst)
+
+        btns = tk.Frame(body, bg=COLOR_CARD)
+        btns.pack(fill="x", pady=(16, 0))
+        make_button(btns, "Compare", do_compare, COLOR_PURPLE).pack(side="left")
         make_button(btns, "Copy", do_copy, COLOR_GREEN, bold=True).pack(side="right")
-        make_button(btns, "Cancel", win.destroy, COLOR_ACCENT).pack(side="right", padx=(0, 8))
+        make_button(btns, "Cancel", win.destroy, "#64748b").pack(side="right", padx=(0, 8))
+        win.bind("<Return>", lambda _e: do_copy())
 
         win.update_idletasks()
-        win.geometry("+%d+%d" % (self.root.winfo_rootx() + 200, self.root.winfo_rooty() + 200))
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 3
+        win.geometry("+%d+%d" % (max(0, x), max(0, y)))
         win.grab_set()
+        win.focus_set()
 
     def open_compare_files(self):
         output_dir = self.sit_folder_var.get().strip()
@@ -2178,13 +2269,14 @@ class SPFileGenerator:
         self.clear_inputs(notify=False)
         messagebox.showinfo("Deleted", "Deleted:\n\n" + "\n".join(targets))
 
-    def show_list_dialog(self, title, summary, rows, notes=None):
+    def show_list_dialog(self, title, summary, rows, notes=None, notes_title="Warnings"):
         """rows: list of (sp_name, status) tuples."""
         win = tk.Toplevel(self.root)
         win.title(title)
         win.minsize(420, 300)
         win.configure(bg=COLOR_BG)
         win.transient(self.root)
+        win.bind("<Escape>", lambda _e: win.destroy())
 
         tk.Label(
             win, text=summary, font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT,
@@ -2194,7 +2286,18 @@ class SPFileGenerator:
         if notes:
             nbox = make_code_box(win, height=6, wrap=tk.WORD)
             nbox.pack(fill="x", padx=14, pady=(0, 6))
-            nbox.insert("1.0", "Warnings:\n" + "\n".join(notes))
+            nbox.insert("1.0", notes_title + ":\n" + "\n".join(notes))
+            if notes_title == "Problems":
+                nbox.tag_configure("error", foreground="#dc2626")
+                nbox.tag_configure("warn", foreground="#c2410c")
+                nbox.tag_add("error", "1.0", "end")
+                warn_at = nbox.search("Warnings:", "1.0", stopindex="end")
+                if warn_at:
+                    nbox.tag_remove("error", warn_at, "end")
+                    nbox.tag_add("warn", warn_at, "end")
+            else:
+                nbox.tag_configure("warn", foreground="#c2410c")
+                nbox.tag_add("warn", "1.0", "end")
             nbox.configure(state="disabled")
 
         style = ttk.Style()
@@ -2221,8 +2324,10 @@ class SPFileGenerator:
         tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
 
+        tree.tag_configure("error", foreground="#dc2626")
         for name, status in rows:
-            tree.insert("", "end", values=(name, status))
+            tree.insert("", "end", values=(name, status),
+                        tags=("error",) if status == "Error" else ())
 
         def copy():
             selected = tree.selection()
@@ -2356,13 +2461,15 @@ class SPFileGenerator:
                 + "\n".join(old_files)
             )
 
-        if problems:
-            messagebox.showerror(
-                "Verification Failed",
-                "Scripts Folder: " + scripts_tag + "\n\nProblems found:\n\n" + "\n".join(problems)
-                + (("\n\nWarnings:\n" + "\n".join(warnings)) if warnings else "") + old_note,
-            )
-            return
+        # if problems:
+        #     messagebox.showerror(
+        #         "Verification Failed",
+        #         "Scripts Folder: " + scripts_tag + "\n\nProblems found:\n\n" + "\n".join(problems)
+        #         + (("\n\nWarnings:\n" + "\n".join(warnings)) if warnings else "") + old_note,
+        #     )
+        #     return
+
+
 
         rows = (
             [(n, "New") for n in new_sps]
@@ -2370,6 +2477,24 @@ class SPFileGenerator:
             + [(n, "Unchanged") for n in unchanged_sps]
             + [(n, "Orphan Backup") for n in orphan_sps]
         )
+
+        if problems:
+            bad = [
+                n for n in sorted(scripts_names | backup_names, key=str.lower)
+                if any(p.startswith((scripts_tag + "\\" + n + ".sql:", "Backup\\" + n + ".sql:"))
+                       for p in problems)
+            ]
+            self.show_list_dialog(
+                "Verification Failed - " + scripts_tag,
+                "Scripts Folder: " + scripts_tag + "\n"
+                + str(len(problems)) + " problem(s) found. Double-click an SP to open and fix it."
+                + old_note,
+                [(n, "Error") for n in bad] + [r for r in rows if r[0] not in bad],
+                notes=problems + (["", "Warnings:"] + warnings if warnings else []),
+                notes_title="Problems",
+            )
+            return
+
         summary = (
             "Scripts Folder: " + scripts_tag + "\n"
             + "All " + str(checked) + " SQL file(s) match their stored procedure names.\n"
@@ -2389,6 +2514,7 @@ class SPFileGenerator:
         win.minsize(700, 560)
         win.configure(bg=COLOR_BG)
         win.transient(self.root)
+        win.bind("<Escape>", lambda _e: win.destroy())
 
         def _crf_folder_name():
             """Derive CRF folder basename from Output Scripts Folder (…/ECRF-xxx-…/SIT Scripts)."""
@@ -2417,6 +2543,7 @@ class SPFileGenerator:
             values=self.sample_urls,
         )
         url_combo.pack(fill="x", ipady=3)
+        url_combo.focus_set()
         if self.sample_urls:
             url_combo.set(self.sample_urls[0])  # pre-select most recent
 
