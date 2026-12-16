@@ -423,7 +423,7 @@ def resource_path(relative_path):
 
 
 CONFIG_FILE = os.path.join(resource_base_dir(), "sp_generator_config.json")
-CONFIG_KEYS = ("crf_root", "crf_number", "crf_numbers", "sit_folder", "sample_urls", "script_folder", "recent_sps", "muted_sps", "beyond_compare_path")
+CONFIG_KEYS = ("crf_root", "crf_number", "crf_numbers", "sit_folder", "sample_urls", "script_folder", "recent_sps", "mutes", "sp_order", "beyond_compare_path")
 
 def load_config():
     try:
@@ -441,9 +441,11 @@ def load_config():
                         result[k] = [data["last_sample_url"].strip()]
                     else:
                         result[k] = []
+                elif k in ("mutes", "sp_order"):
+                    result[k] = v if isinstance(v, dict) else {}
                 elif isinstance(v, str):
                     result[k] = v
-                elif k in ("crf_numbers", "recent_sps", "muted_sps"):
+                elif k in ("crf_numbers", "recent_sps"):
                     result[k] = [c for c in v if isinstance(c, str) and c.strip()] if isinstance(v, list) else []
             return result
     except (OSError, ValueError):
@@ -1281,9 +1283,10 @@ class SPFileGenerator:
         self.script_folder_var = tk.StringVar(value=saved_folder if saved_folder in SCRIPT_FOLDERS else SCRIPT_FOLDERS[0])
         self.sp_name_var = tk.StringVar()
         self.is_new_var = tk.BooleanVar(value=False)
-        self.mute_risky_var = tk.BooleanVar(value=False)
+        
         self.recent_sps = list(cfg.get("recent_sps") or [])
-        self.muted_sps = {s.lower() for s in (cfg.get("muted_sps") or [])}
+        self.mutes = cfg.get("mutes") or {}   # {crf folder: [muted sp names]}
+        self.sp_order = cfg.get("sp_order") or {}   # {crf folder: [sp names, first to last]}
         self.bc_path = cfg.get("beyond_compare_path", "")
         # When True and is_new: on Generate, use SP name from Modified tab content
         # and rename the on-disk file (replace old filename with the new name).
@@ -1301,7 +1304,7 @@ class SPFileGenerator:
 
         self._build_ui()
         self._clean_state = self._tab_state()
-        self.sp_name_var.trace_add("write", lambda *_: self.sync_mute_var())
+
         shutil.rmtree(BC_TEMP_DIR, ignore_errors=True)   # old Beyond Compare temp copies
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -1315,7 +1318,8 @@ class SPFileGenerator:
                 "sample_urls": self.sample_urls[:MAX_RECENT_URLS],
                 "script_folder": self.script_folder_var.get(),
                 "recent_sps": self.recent_sps[:MAX_RECENT_SPS],
-                "muted_sps": sorted(self.muted_sps),
+                "mutes": self.mutes,
+                "sp_order": self.sp_order,
                 "beyond_compare_path": self.bc_path,
             })
         except OSError:
@@ -1349,19 +1353,23 @@ class SPFileGenerator:
         self.save_settings()
 
     # ---- risky-warning mute (per SP) ----
-    def sync_mute_var(self):
-        self.mute_risky_var.set(clean_sp_name(self.sp_name_var.get()).lower() in self.muted_sps)
+    # ---- verify mutes (per CRF + SP) ----
+    def _mute_crf_key(self):
+        path = os.path.normpath(self.sit_folder_var.get().strip())
+        if os.path.basename(path) in SCRIPT_FOLDERS:
+            path = os.path.dirname(path)
+        return os.path.basename(path).lower()
 
-    def on_mute_toggle(self):
-        name = clean_sp_name(self.sp_name_var.get())
-        if not name:
-            self.mute_risky_var.set(False)
-            messagebox.showinfo("SP Name Required", "Enter or open an SP first.")
-            return
-        if self.mute_risky_var.get():
-            self.muted_sps.add(name.lower())
+    def is_muted(self, sp_name):
+        return sp_name.lower() in self.mutes.get(self._mute_crf_key(), [])
+
+    def toggle_mute(self, sp_name):
+        key = self._mute_crf_key()
+        sps = set(self.mutes.get(key, [])) ^ {sp_name.lower()}
+        if sps:
+            self.mutes[key] = sorted(sps)
         else:
-            self.muted_sps.discard(name.lower())
+            self.mutes.pop(key, None)
         self.save_settings()
 
     # ---- unsaved changes ----
@@ -1605,6 +1613,49 @@ class SPFileGenerator:
         win.grab_set()
         win.focus_set()
 
+    def open_order_dialog(self):
+        output_dir = self.sit_folder_var.get().strip()
+        if not output_dir or not os.path.isdir(output_dir):
+            messagebox.showwarning(
+                "Output Folder Required",
+                "Select or find the exact CRF Scripts output folder first.",
+            )
+            return
+        key = self._mute_crf_key()
+
+        win = tk.Toplevel(self.root)
+        win.title("Compare Files Order")
+        win.geometry("520x420")
+        win.configure(bg=COLOR_BG)
+        win.transient(self.root)
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+        tk.Label(win, text="SPs to show first, one per line (others keep the default order):",
+                 font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT, anchor="w").pack(fill="x", padx=14, pady=(14, 6))
+
+        btns = tk.Frame(win, bg=COLOR_BG)
+        btns.pack(side="bottom", fill="x", padx=14, pady=(0, 14))
+
+        box = make_code_box(win, wrap=tk.NONE, undo=True)
+        box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        box.insert("1.0", "\n".join(self.sp_order.get(key, [])))
+        bind_select_all(box)
+        box.focus_set()
+
+        def save():
+            names = [clean_sp_name(line) for line in box.get("1.0", "end-1c").splitlines()]
+            names = [n for n in names if n]
+            if names:
+                self.sp_order[key] = names
+            else:
+                self.sp_order.pop(key, None)   # empty = default order
+            self.save_settings()
+            win.destroy()
+
+        make_button(btns, "Save", save, COLOR_GREEN, bold=True).pack(side="right")
+        make_button(btns, "Cancel", win.destroy, "#64748b").pack(side="right", padx=(0, 8))
+        win.grab_set()
+
     def open_compare_files(self):
         output_dir = self.sit_folder_var.get().strip()
         if not output_dir or not os.path.isdir(output_dir):
@@ -1634,8 +1685,13 @@ class SPFileGenerator:
                 messagebox.showerror("Read Failed", name + ": " + str(ex))
                 return
 
-        # Modified SPs first, new SPs below; alphabetical within each group
-        items.sort(key=lambda item: (item[0].endswith("  [New]"), item[0].lower()))
+        # # Modified SPs first, new SPs below; alphabetical within each group
+        # items.sort(key=lambda item: (item[0].endswith("  [New]"), item[0].lower()))
+        # Preferred SPs first (saved order); the rest: modified, then new, alphabetical
+        order = {n.lower(): i for i, n in enumerate(self.sp_order.get(self._mute_crf_key(), []))}
+        items.sort(key=lambda item: (
+            order.get(item[0].replace("  [New]", "").lower(), len(order)),
+            item[0].endswith("  [New]"), item[0].lower()))
 
         if not items:
             messagebox.showinfo(
@@ -1702,9 +1758,6 @@ class SPFileGenerator:
             self.is_new_var,
             command=self.on_new_toggle,
         ).grid(row=4, column=1, sticky="w", pady=(10, 2))
-
-        make_check(top, "Mute risky warnings", self.mute_risky_var,
-            command=self.on_mute_toggle).grid(row=4, column=2, sticky="w", padx=(10, 0), pady=(10, 2))
 
         # Shown only when an existing single-file SP was opened (is_new).
         # If checked: on Generate use the SP name from the Modified tab script
@@ -1786,7 +1839,10 @@ class SPFileGenerator:
         make_button(file_actions, "Open Folder", self.open_output_folder, COLOR_TEAL).pack(side="left", padx=(8, 0))
         make_button(file_actions, "Generate URLs", self.open_url_generator, COLOR_ACCENT).pack(side="left", padx=(8, 0))
         make_button(file_actions, "Compare Files", self.open_compare_files, COLOR_PURPLE).pack(side="left", padx=(8, 0))
-
+        order_btn = make_button(file_actions, "⇅", self.open_order_dialog, COLOR_PURPLE, padx=10)
+        order_btn.pack(side="left", padx=(4, 0))
+        add_tooltip(order_btn, "Set SP order for Compare Files")
+        
         # Separator between file actions and cleanup actions
         tk.Frame(bottom, bg=COLOR_BORDER, width=5).pack(side="left", fill="y", padx=14, pady=5)
 
@@ -2311,13 +2367,15 @@ class SPFileGenerator:
         table.pack(fill="both", expand=True, padx=14, pady=(0, 8))
 
         tree = ttk.Treeview(
-            table, columns=("name", "status"), show="headings",
+            table, columns=("name", "status", "mute"), show="headings",
             style="SP.Treeview", selectmode="extended",
         )
         tree.heading("name", text="SP Name", anchor="w")
         tree.heading("status", text="Status", anchor="w")
-        tree.column("name", width=400, anchor="w")
+        tree.heading("mute", text="Mute All Warnings & Errors")
+        tree.column("name", width=360, anchor="w")
         tree.column("status", width=110, anchor="w", stretch=False)
+        tree.column("mute", width=220, anchor="center", stretch=False)
 
         scroll = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -2326,8 +2384,19 @@ class SPFileGenerator:
 
         tree.tag_configure("error", foreground="#dc2626")
         for name, status in rows:
-            tree.insert("", "end", values=(name, status),
-                        tags=("error",) if status == "Error" else ())
+            mark = "☑" if self.is_muted(name) else "☐"
+            tree.insert("", "end", values=(name, status, mark), tags=("error",) if status == "Error" else ())
+
+        def on_click(event):
+            iid = tree.identify_row(event.y)
+            if not iid or tree.identify_column(event.x) != "#3":
+                return None
+            self.toggle_mute(tree.item(iid, "values")[0])
+            win.destroy()
+            self.root.after_idle(self.verify_files)   # re-run so the notes and statuses refresh
+            return "break"
+
+        tree.bind("<Button-1>", on_click)
 
         def copy():
             selected = tree.selection()
@@ -2353,6 +2422,7 @@ class SPFileGenerator:
             self.sp_name_var.set(sp_name)
             win.destroy()  # close verify dialog so focus returns to main window
             self.open_sp_files()
+            self.notebook.select(0)  # start on the Modified SP tab
 
         tree.bind("<Double-1>", on_double_click)
         tree.bind("<Control-a>", select_all)
@@ -2367,7 +2437,7 @@ class SPFileGenerator:
         make_button(btns, "Copy", copy, COLOR_TEAL).pack(side="right", padx=(0, 8))
 
         # Center on the screen
-        w, h = 580, 460 + (170 if notes else 0)
+        w, h = 760, 460 + (170 if notes else 0)
         x = (win.winfo_screenwidth() - w) // 2
         y = (win.winfo_screenheight() - h) // 2
         win.geometry("{}x{}+{}+{}".format(w, h, x, y))
@@ -2409,15 +2479,16 @@ class SPFileGenerator:
                     problems.append(where + ": could not read (" + str(ex) + ")")
                     continue
                 texts[(tag, name[:-4])] = content
-                for issue in (
-                    name_problem(name[:-4], content, where),
-                    action_problem(where, content, tag == "Backup",
-                                   os.path.isfile(os.path.join(output_dir, "Backup", name))),
-                ):
-                    if issue:
-                        problems.append(issue)
-                problems.extend(where + ": " + s for s in syntax_problems(content))
-                if tag == scripts_tag and name[:-4].lower() not in self.muted_sps:
+                if not self.is_muted(name[:-4]):
+                    for issue in (
+                        name_problem(name[:-4], content, where),
+                        action_problem(where, content, tag == "Backup",
+                                       os.path.isfile(os.path.join(output_dir, "Backup", name))),
+                    ):
+                        if issue:
+                            problems.append(issue)
+                    problems.extend(where + ": " + s for s in syntax_problems(content))
+                if tag == scripts_tag and not self.is_muted(name[:-4]):
                     warnings.extend(where + ": " + s for s in risky_statements(content))
 
         sp_name = clean_sp_name(self.sp_name_var.get())
@@ -2428,14 +2499,15 @@ class SPFileGenerator:
             for label, text in tabs:
                 if not text.strip():
                     continue
-                for issue in (
-                    name_problem(sp_name, text, label),
-                    action_problem(label, text, label.startswith("Backup"), not self.is_new_var.get()),
-                ):
-                    if issue:
-                        problems.append(issue)
-                problems.extend(label + ": " + s for s in syntax_problems(text))
-                if label.startswith("Modified") and sp_name.lower() not in self.muted_sps:
+                if not self.is_muted(sp_name):
+                    for issue in (
+                        name_problem(sp_name, text, label),
+                        action_problem(label, text, label.startswith("Backup"), not self.is_new_var.get()),
+                    ):
+                        if issue:
+                            problems.append(issue)
+                    problems.extend(label + ": " + s for s in syntax_problems(text))
+                if label.startswith("Modified") and not self.is_muted(sp_name):
                     warnings.extend(label + ": " + s for s in risky_statements(text))
 
         scripts_names, backup_names = names_by_tag[scripts_tag], names_by_tag["Backup"]
@@ -2449,8 +2521,10 @@ class SPFileGenerator:
         ]
         modified_sps = [n for n in both if n not in unchanged_sps]
         warnings = (
-            ["Orphan backup (no script in " + scripts_tag + "): Backup\\" + n + ".sql" for n in orphan_sps]
-            + ["Unchanged (identical to Backup): " + n for n in unchanged_sps]
+            ["Orphan backup (no script in " + scripts_tag + "): Backup\\" + n + ".sql"
+             for n in orphan_sps if not self.is_muted(n)]
+            + ["Unchanged (identical to Backup): " + n
+               for n in unchanged_sps if not self.is_muted(n)]
             + warnings
         )
 
@@ -2497,7 +2571,7 @@ class SPFileGenerator:
 
         summary = (
             "Scripts Folder: " + scripts_tag + "\n"
-            + "All " + str(checked) + " SQL file(s) match their stored procedure names.\n"
+            + "No errors in " + str(checked) + " SQL file(s) (muted checks excluded).\n"
             + "New: " + str(len(new_sps)) + "    Modified: " + str(len(modified_sps))
             + "    Unchanged: " + str(len(unchanged_sps)) + "    Orphan backups: " + str(len(orphan_sps))
             + old_note
