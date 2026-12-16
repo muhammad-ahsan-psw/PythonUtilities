@@ -52,8 +52,8 @@ CONN_RE = re.compile(
     r"username|initial catalog|database)(\s*=\s*)([^;\"'\r\n]+)"
 )
 KV_RE = re.compile(
-    r"(?i)([\"']?[\w.-]*" + SECRET_KEYS + r"[\w.-]*[\"']?\s*[:=]\s*)"
-    r"(\[[A-Z]+_\d+\]|\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&}\]\"']+)"
+    r"(?i)([\"']?[\w.-]*" + SECRET_KEYS + r"[\w.-]*[\"']?\s*[:=](?!=)\s*)"
+    r"(\[[A-Z]+_\d+\]|N'[^'\r\n]*'|\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&}\]\"']+)"
 )
 XML_RE = re.compile(
     r"(?is)(<([\w:.-]*" + SECRET_KEYS + r"[\w:.-]*)(?:\s[^>]*)?>)([^<]+)(</\2\s*>)"
@@ -80,6 +80,31 @@ DOMAIN_RE = re.compile(
 TOKEN_RE = re.compile(
     r"\b(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])[A-Za-z0-9+_-]{32,}={0,2}"
 )
+
+EXTRA_RULES = [  # (category, regex); group 1 is kept, group 2 is masked
+    ("SECRET", re.compile(r"(?i)((?<![?&\w@])(?:password|pwd)\s*=[ \t]*)([^;\"'\r\n]+)(?=;)")),
+    ("SECRET", re.compile(r"(?i)(\bkey\s*=\s*\"[^\"\r\n]*" + SECRET_KEYS + r"[^\"\r\n]*\"\s+value\s*=\s*\")([^\"\r\n]+)")),
+    ("SECRET", re.compile(r"(\b(?:sqlcmd|bcp|osql)\b[^\r\n]*?\s-P\s*)(\"[^\"\r\n]*\"|\S+)")),
+    ("SECRET", re.compile(r"(\bNetworkCredential\s*\(\s*[^,\r\n]+,\s*\")([^\"\r\n]+)")),
+    # "password is X" / "Pass: X"
+    ("SECRET", re.compile(r"(?i)(\b(?:password|passwd|pwd|pass)\b[ \t]*(?:is\b|:|-)[ \t]*)(?![@\[\"'])((?=\S*[\d@#$!%^&*])\S{4,})")),
+    # password word on one line, the value alone on the next
+    ("SECRET", re.compile(r"(?i)(\b(?:password|passwd|pwd|pass)\b[^\r\n]*\n\s*)(?![@\[#])(?!\w+=)(?!\S*\[[A-Z]+_\d)((?=\S*\d)(?=\S*[A-Za-z@#$!%^&*])\S{4,})(?=[ \t]*$)", re.M)),
+    ("CNIC", re.compile(r"()\b(\d{5}-\d{7}-\d)\b")),
+    ("PHONE", re.compile(r"()(?<![\w+])((?:\+92|0092|0)[ -]?3\d{2}[ -]?\d{7})\b")),
+    ("IBAN", re.compile(r"()\b(PK\d{2}[A-Z]{4}\d{16})\b")),
+    ("STRN", re.compile(r"()\b(\d{2}-\d{2}-\d{4}-\d{3}-\d{2})\b")),
+    ("STRN", re.compile(r"(?i)(STRN\w*[\]\"']?\s*[=:>]\s*N?[\"']?)(\d{13})\b")),
+    # CNIC typed without dashes
+    ("CNIC", re.compile(r"()(?<![\w.+-])([1-7]\d{12})(?![\w-])(?!\.\d)")),
+    ("CONTAINER", re.compile(r"()\b([A-Z]{3}[UJZ][ -]?\d{7})\b")),
+    # quoted trader names / addresses: ImporterName = '...'
+    ("NAME", re.compile(r"(?i)((?:consignee|consignor|importer|exporter|trader|declarant|owner)\w*?(?:name|address)\w*[\]\"']?\s*(?:=|:|\bLIKE\b)\s*N?[\"'])([^\"'\r\n]+)")),
+]
+
+# NTN (VARCHAR 7) is a bare value, so mask it only when the text mentions NTN
+NTN_HINT_RE = re.compile(r"(?i)ntn")
+NTN_RE = re.compile(r"(?<!\w)(?<!\d\.)(?:\d{7}|[A-Z]\d{6})(?:-\d)?(?!\w)(?!\.\d)")
 
 def resource_path(relative_path):
     # Bundled files (icon) live in PyInstaller's temp folder when frozen.
@@ -182,10 +207,19 @@ class Sanitizer:
 
     def _kv(self, m):
         prefix, val = m.groups()
+        if val[:2] in ("N'", "n'"):  # SQL unicode literal
+            prefix, val = prefix + val[0], val[1:]
         if self._masked(val):
             return m.group(0)
         q = val[0] if val[0] in "\"'" else ""
         return prefix + q + self.ph("SECRET", val.strip("\"'")) + q
+
+    def _extra(self, cat):
+        def cb(m):
+            if self._masked(m.group(2)):
+                return m.group(0)
+            return m.group(1) + self.ph(cat, m.group(2))
+        return cb
 
     def _xml(self, m):
         open_tag, _name, val, close = m.groups()
@@ -240,6 +274,10 @@ class Sanitizer:
         text = HOSTHDR_RE.sub(self._hosthdr, text)
         text = CURL_U_RE.sub(self._curl_u, text)
         text = JWT_RE.sub(lambda m: self.ph("TOKEN", m.group(0)), text)
+        for cat, rx in EXTRA_RULES:
+            text = rx.sub(self._extra(cat), text)
+        if NTN_HINT_RE.search(text):
+            text = NTN_RE.sub(self._simple("NTN", set()), text)
         text = CONN_RE.sub(self._conn, text)
         text = KV_RE.sub(self._kv, text)
         text = XML_RE.sub(self._xml, text)
