@@ -495,6 +495,12 @@ def clean_sp_name(text):
         text = text[:-4]
     return text.split(".")[-1].strip("[] ")
 
+def split_sp_order(value):
+    """Saved order -> (top, bottom). Old format was a plain list (top only)."""
+    if isinstance(value, dict):
+        return list(value.get("top", [])), list(value.get("bottom", []))
+    return list(value or []), []
+
 
 def build_sp_urls(sample_url, sp_text):
     """Swap the .sql file name in a sample blob URL for each SP in sp_text."""
@@ -738,14 +744,32 @@ def risky_statements(sql_text):
 #               COMPARE WINDOW (full screen / multi-file)
 # ============================================================
 
-def replace_rows(old_chunk, new_chunk, threshold=0.6):
+def diff_key(line, ignore_case, ignore_ws):
+    """What a line is compared as (case / blanks optionally dropped)."""
+    if ignore_ws:
+        line = re.sub(r"\s+", "", line)
+    return line.lower() if ignore_case else line
+
+
+def char_view(text, ignore_case, ignore_ws):
+    """Text as compared, plus the original index of every kept character."""
+    chars, idx = [], []
+    for i, ch in enumerate(text):
+        if ignore_ws and ch.isspace():
+            continue
+        for c in (ch.lower() if ignore_case else ch):
+            chars.append(c)
+            idx.append(i)
+    return "".join(chars), idx
+
+def replace_rows(old_chunk, new_chunk, threshold=0.6, key=lambda s: s):
     """Align an uneven replace block: pair similar lines (shown as 'replace'),
     the rest become pure delete / insert."""
     left, right, j = [], [], 0
     for o in old_chunk:
         best, best_r = None, threshold
         for k in range(j, len(new_chunk)):
-            r = difflib.SequenceMatcher(None, o, new_chunk[k], autojunk=False).ratio()
+            r = difflib.SequenceMatcher(None, key(o), key(new_chunk[k]), autojunk=False).ratio()
             if r > best_r:
                 best, best_r = k, r
         if best is None:
@@ -764,7 +788,7 @@ def replace_rows(old_chunk, new_chunk, threshold=0.6):
     return left, right
 
 
-def paint_inline(left_w, right_w, left_rows, right_rows):
+def paint_inline(left_w, right_w, left_rows, right_rows, ignore_case=False, ignore_ws=False):
     """Highlight the exact characters that differ on paired 'replace' rows."""
     for w in (left_w, right_w):
         w.configure(state="normal")
@@ -772,18 +796,42 @@ def paint_inline(left_w, right_w, left_rows, right_rows):
     for idx, ((lt, ltag), (rt, rtag)) in enumerate(zip(left_rows, right_rows), start=1):
         if ltag != "replace" or rtag != "replace":
             continue
-        sm = difflib.SequenceMatcher(None, lt, rt, autojunk=False)
+        lv, li = char_view(lt, ignore_case, ignore_ws)
+        rv, ri = char_view(rt, ignore_case, ignore_ws)
+        sm = difflib.SequenceMatcher(None, lv, rv, autojunk=False)
         for op, i1, i2, j1, j2 in sm.get_opcodes():
             if op == "equal":
                 continue
             if i2 > i1:
-                left_w.tag_add("inline", "%d.%d" % (idx, i1), "%d.%d" % (idx, i2))
+                left_w.tag_add("inline", "%d.%d" % (idx, li[i1]), "%d.%d" % (idx, li[i2 - 1] + 1))
             if j2 > j1:
-                right_w.tag_add("inline", "%d.%d" % (idx, j1), "%d.%d" % (idx, j2))
+                right_w.tag_add("inline", "%d.%d" % (idx, ri[j1]), "%d.%d" % (idx, ri[j2 - 1] + 1))
     for w in (left_w, right_w):
         w.configure(state="disabled")
 
-def build_diff_rows(old, new):
+
+def _equal_rows(o_chunk, n_chunk, key):
+    """Matching block: pair the real lines; blank-line runs may differ in length."""
+    left, right = [], []
+    oi = [k for k, t in enumerate(o_chunk) if key(t)]
+    ni = [k for k, t in enumerate(n_chunk) if key(t)]
+    po = pn = 0
+
+    def gap(ob, nb):
+        for t in range(max(len(ob), len(nb))):
+            left.append((ob[t] if t < len(ob) else "", "equal"))
+            right.append((nb[t] if t < len(nb) else "", "equal"))
+
+    for a, b in zip(oi, ni):
+        gap(o_chunk[po:a], n_chunk[pn:b])
+        left.append((o_chunk[a], "equal"))
+        right.append((n_chunk[b], "equal"))
+        po, pn = a + 1, b + 1
+    gap(o_chunk[po:], n_chunk[pn:])
+    return left, right
+
+
+def build_diff_rows(old, new, ignore_case=False, ignore_ws=False):
     """Align two scripts side by side.
     Returns (left_rows, right_rows, change_rows); rows are (text, tag), equal length."""
     if not old.strip():
@@ -793,23 +841,48 @@ def build_diff_rows(old, new):
         change_rows = list(range(len(lines)))
         return left, right, change_rows
 
+    key = lambda s: diff_key(s, ignore_case, ignore_ws)
     old_lines, new_lines = old.splitlines(), new.splitlines()
+    if ignore_ws:   # blank lines don't take part in matching
+        oi = [i for i, t in enumerate(old_lines) if key(t)]
+        ni = [j for j, t in enumerate(new_lines) if key(t)]
+    else:
+        oi, ni = list(range(len(old_lines))), list(range(len(new_lines)))
+
+    matcher = difflib.SequenceMatcher(
+        None, [key(old_lines[i]) for i in oi], [key(new_lines[j]) for j in ni], autojunk=False)
+    ops = matcher.get_opcodes()
     left, right = [], []
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            left += [(t, "equal") for t in old_lines[i1:i2]]
-            right += [(t, "equal") for t in new_lines[j1:j2]]
-        elif tag == "replace" and (i2 - i1) == (j2 - j1):
-            left += [(t, "replace") for t in old_lines[i1:i2]]
-            right += [(t, "replace") for t in new_lines[j1:j2]]
-        elif tag == "replace":                      # NEW
-            l, r = replace_rows(old_lines[i1:i2], new_lines[j1:j2])
+    po = pn = 0
+    for n, (tag, i1, i2, j1, j2) in enumerate(ops):
+        last = n == len(ops) - 1
+        o_end = len(old_lines) if last else (oi[i2 - 1] + 1 if i2 > i1 else po)
+        n_end = len(new_lines) if last else (ni[j2 - 1] + 1 if j2 > j1 else pn)
+        o_chunk, n_chunk = old_lines[po:o_end], new_lines[pn:n_end]
+        po, pn = o_end, n_end
+
+        if tag != "equal" and ignore_ws:
+            a = next((k for k, t in enumerate(o_chunk) if key(t)), len(o_chunk))
+            b = next((k for k, t in enumerate(n_chunk) if key(t)), len(n_chunk))
+            l, r = _equal_rows(o_chunk[:a], n_chunk[:b], key)   # leading blanks -> plain rows
             left += l
             right += r
-        else:  # delete / insert / uneven replace
-            left += [(t, "delete") for t in old_lines[i1:i2]] + [("", "pad")] * (j2 - j1)
-            right += [("", "pad")] * (i2 - i1) + [(t, "insert") for t in new_lines[j1:j2]]
+            o_chunk, n_chunk = o_chunk[a:], n_chunk[b:]
+            
+        if tag == "equal":
+            l, r = _equal_rows(o_chunk, n_chunk, key)
+            left += l
+            right += r
+        elif tag == "replace" and len(o_chunk) == len(n_chunk):
+            left += [(t, "replace") for t in o_chunk]
+            right += [(t, "replace") for t in n_chunk]
+        elif tag == "replace":
+            l, r = replace_rows(o_chunk, n_chunk, key=key)
+            left += l
+            right += r
+        else:  # delete / insert
+            left += [(t, "delete") for t in o_chunk] + [("", "pad")] * len(n_chunk)
+            right += [("", "pad")] * len(o_chunk) + [(t, "insert") for t in n_chunk]
 
     change_rows = [
         i for i, ((_a, lt), (_b, rt)) in enumerate(zip(left, right))
@@ -1021,6 +1094,9 @@ class CompareWindow(tk.Toplevel):
         for text, mode in (("All", "all"), ("Diffs", "diffs")):
             make_chip(bar, text, app._diff_mode, mode, self.repaint).pack(side="left", padx=(0, 6))
         make_chip(bar, "+ Context", app._diff_context, command=self.on_context_toggle).pack(side="left", padx=(0, 8))
+
+        make_chip(bar, "Ignore Case", app._diff_ignore_case, command=self.reload).pack(side="left", padx=(0, 6))
+        make_chip(bar, "Ignore Blanks", app._diff_ignore_ws, command=self.reload).pack(side="left", padx=(0, 8))
         
         make_button(bar, "Prev Change", self.prev_change, COLOR_TEAL,
                     pady=3, padx=10, font_size=9).pack(side="left", padx=(0, 4))
@@ -1100,7 +1176,7 @@ class CompareWindow(tk.Toplevel):
         w.tag_configure("equal", background="#fafbfc", foreground=COLOR_TEXT)
         w.tag_configure("insert", background="#dcfce7", foreground="#14532d")
         w.tag_configure("delete", background="#fee2e2", foreground="#7f1d1d")
-        w.tag_configure("replace", background="#fef9c3", foreground="#713f12")
+        w.tag_configure("replace", background="#fffbeb", foreground=COLOR_TEXT)
         w.tag_configure("pad", background="#f1f5f9", foreground="#94a3b8")
         # w.tag_configure("inline", background="#fde047", foreground="#422006")
         w.tag_configure("current_change", background="#93c5fd")
@@ -1175,7 +1251,8 @@ class CompareWindow(tk.Toplevel):
         i %= len(self.items)
         self.index = i
         name, old, new = self.items[i]
-        self.left_rows, self.right_rows, self.change_rows = build_diff_rows(old, new)
+        self.left_rows, self.right_rows, self.change_rows = build_diff_rows(
+            old, new, self.app._diff_ignore_case.get(), self.app._diff_ignore_ws.get())
         self.hunks = group_hunks(self.change_rows)
         self.nav_index = -1
 
@@ -1191,6 +1268,9 @@ class CompareWindow(tk.Toplevel):
 
         self.repaint()
         self.after_idle(self.next_change)   # jump to the first change
+
+    def reload(self):
+        self.show_item(self.index)
 
     def on_context_toggle(self):
         if self.app._diff_context.get() and self.app._diff_mode.get() == "all":
@@ -1224,7 +1304,8 @@ class CompareWindow(tk.Toplevel):
         )
         self._paint(self.left, left_view)
         self._paint(self.right, right_view)
-        paint_inline(self.left, self.right, left_view, right_view)
+        paint_inline(self.left, self.right, left_view, right_view,
+                app._diff_ignore_case.get(), app._diff_ignore_ws.get())
         self.finder.refresh(jump=False)
 
     @staticmethod
@@ -1625,28 +1706,40 @@ class SPFileGenerator:
 
         win = tk.Toplevel(self.root)
         win.title("Compare Files Order")
-        win.geometry("520x420")
+        win.geometry("520x460")
         win.configure(bg=COLOR_BG)
         win.transient(self.root)
         win.bind("<Escape>", lambda _e: win.destroy())
 
-        tk.Label(win, text="SPs to show first, one per line (others keep the default order):",
-                 font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT, anchor="w").pack(fill="x", padx=14, pady=(14, 6))
+        tk.Label(
+            win,
+            text="One SP per line. SPs above the  ...  line go first, SPs below it go last.\n"
+                 "All other SPs stay in the default order in the middle.",
+            font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT, anchor="w", justify="left",
+        ).pack(fill="x", padx=14, pady=(14, 6))
 
         btns = tk.Frame(win, bg=COLOR_BG)
         btns.pack(side="bottom", fill="x", padx=14, pady=(0, 14))
 
         box = make_code_box(win, wrap=tk.NONE, undo=True)
         box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
-        box.insert("1.0", "\n".join(self.sp_order.get(key, [])))
+        top, bottom = split_sp_order(self.sp_order.get(key))
+        box.insert("1.0", "\n".join(top + ["..."] + bottom))
         bind_select_all(box)
         box.focus_set()
 
         def save():
-            names = [clean_sp_name(line) for line in box.get("1.0", "end-1c").splitlines()]
-            names = [n for n in names if n]
-            if names:
-                self.sp_order[key] = names
+            top, bottom, past_sep = [], [], False
+            for line in box.get("1.0", "end-1c").splitlines():
+                s = line.strip()
+                if s and re.fullmatch(r"(\.+|…)", s):    # separator line
+                    past_sep = True
+                    continue
+                name = clean_sp_name(s)
+                if name:
+                    (bottom if past_sep else top).append(name)
+            if top or bottom:
+                self.sp_order[key] = {"top": top, "bottom": bottom}
             else:
                 self.sp_order.pop(key, None)   # empty = default order
             self.save_settings()
@@ -1687,11 +1780,21 @@ class SPFileGenerator:
 
         # # Modified SPs first, new SPs below; alphabetical within each group
         # items.sort(key=lambda item: (item[0].endswith("  [New]"), item[0].lower()))
-        # Preferred SPs first (saved order); the rest: modified, then new, alphabetical
-        order = {n.lower(): i for i, n in enumerate(self.sp_order.get(self._mute_crf_key(), []))}
-        items.sort(key=lambda item: (
-            order.get(item[0].replace("  [New]", "").lower(), len(order)),
-            item[0].endswith("  [New]"), item[0].lower()))
+        
+        # Top SPs first, bottom SPs last; the rest in the middle: modified, then new, alphabetical
+        top, bottom = split_sp_order(self.sp_order.get(self._mute_crf_key()))
+        top_idx = {n.lower(): i for i, n in enumerate(top)}
+        bottom_idx = {n.lower(): i for i, n in enumerate(bottom)}
+
+        def sort_key(item):
+            base = item[0].replace("  [New]", "").lower()
+            if base in top_idx:
+                return (0, top_idx[base], False, base)
+            if base in bottom_idx:
+                return (2, bottom_idx[base], False, base)
+            return (1, 0, item[0].endswith("  [New]"), item[0].lower())
+
+        items.sort(key=sort_key)
 
         if not items:
             messagebox.showinfo(
@@ -1842,7 +1945,7 @@ class SPFileGenerator:
         order_btn = make_button(file_actions, "⇅", self.open_order_dialog, COLOR_PURPLE, padx=10)
         order_btn.pack(side="left", padx=(4, 0))
         add_tooltip(order_btn, "Set SP order for Compare Files")
-        
+
         # Separator between file actions and cleanup actions
         tk.Frame(bottom, bg=COLOR_BORDER, width=5).pack(side="left", fill="y", padx=14, pady=5)
 
@@ -1890,6 +1993,8 @@ class SPFileGenerator:
         # View mode: All / Only Diffs / Context
         self._diff_mode = tk.StringVar(value="all")
         self._diff_context = tk.BooleanVar(value=False)
+        self._diff_ignore_case = tk.BooleanVar(value=False)
+        self._diff_ignore_ws = tk.BooleanVar(value=False)
         self._ctx_before = tk.IntVar(value=5)
         self._ctx_after = tk.IntVar(value=5)
         self._ctx_cmt_before = tk.IntVar(value=2)
@@ -1903,6 +2008,8 @@ class SPFileGenerator:
         for text, mode in (("All", "all"), ("Diffs", "diffs")):
             make_chip(mode_row, text, self._diff_mode, mode, self._apply_diff_view).pack(side="left", padx=(0, 6))
         make_chip(mode_row, "+ Context", self._diff_context, command=self._on_context_toggle).pack(side="left", padx=(0, 8))
+        make_chip(mode_row, "Ignore Case", self._diff_ignore_case).pack(side="left", padx=(0, 6))
+        make_chip(mode_row, "Ignore Blanks", self._diff_ignore_ws).pack(side="left", padx=(0, 8))
 
         make_button(
             diff_toolbar, "Prev Change", self.diff_prev_change,
@@ -2008,7 +2115,9 @@ class SPFileGenerator:
             #     if self.notebook.index("current") == 2 else None)
             # self.root.bind("<Shift-F3>", lambda _e: self.diff_search.step(-1)
             #     if self.notebook.index("current") == 2 else None)
-            
+        for var in (self._diff_ignore_case, self._diff_ignore_ws):
+            var.trace_add("write", lambda *_: self.refresh_diff())
+
 
     def browse_crf_root(self):
         folder = filedialog.askdirectory(
@@ -2832,7 +2941,7 @@ class SPFileGenerator:
             widget.tag_configure("equal", background="#fafbfc", foreground=COLOR_TEXT)
             widget.tag_configure("insert", background="#dcfce7", foreground="#14532d")   # green
             widget.tag_configure("delete", background="#fee2e2", foreground="#7f1d1d")   # red
-            widget.tag_configure("replace", background="#fef9c3", foreground="#713f12")  # yellow
+            widget.tag_configure("replace", background="#fffbeb", foreground=COLOR_TEXT)
             widget.tag_configure("pad", background="#f1f5f9", foreground="#94a3b8")
             widget.tag_configure("inline", background="#fde047", foreground="#422006")
             widget.tag_configure("current_change", background="#93c5fd")  # blue highlight for nav
@@ -2894,22 +3003,22 @@ class SPFileGenerator:
             widget.tag_add(tag, start, end)
         widget.configure(state="disabled")
 
-    def _append_replace_block(self, left_rows, right_rows, old_chunk, new_chunk):
-        """
-        Color a replace hunk properly:
-        - same number of lines → yellow (line-level edit)
-        - different counts → red on left, green on right (structural add/remove)
-        """
-        if len(old_chunk) == len(new_chunk) and len(old_chunk) > 0:
-            for o, n in zip(old_chunk, new_chunk):
-                left_rows.append((o, "replace"))
-                right_rows.append((n, "replace"))
-            return
+    # def _append_replace_block(self, left_rows, right_rows, old_chunk, new_chunk):
+    #     """
+    #     Color a replace hunk properly:
+    #     - same number of lines → yellow (line-level edit)
+    #     - different counts → red on left, green on right (structural add/remove)
+    #     """
+    #     if len(old_chunk) == len(new_chunk) and len(old_chunk) > 0:
+    #         for o, n in zip(old_chunk, new_chunk):
+    #             left_rows.append((o, "replace"))
+    #             right_rows.append((n, "replace"))
+    #         return
 
-        # Structural change: pair similar lines, rest is delete / insert
-        l, r = replace_rows(old_chunk, new_chunk)
-        left_rows.extend(l)
-        right_rows.extend(r)
+    #     # Structural change: pair similar lines, rest is delete / insert
+    #     l, r = replace_rows(old_chunk, new_chunk)
+    #     left_rows.extend(l)
+    #     right_rows.extend(r)
 
     def refresh_diff(self):
         """Rebuild the full Diff alignment from Modified / Backup tabs, then apply view mode."""
@@ -2929,36 +3038,43 @@ class SPFileGenerator:
             self._apply_diff_view()
             return
 
-        old_lines = old.splitlines()
-        new_lines = new.splitlines()
-        matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+        # old_lines = old.splitlines()
+        # new_lines = new.splitlines()
+        # matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
 
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            if tag == "equal":
-                for line in old_lines[i1:i2]:
-                    left_rows.append((line, "equal"))
-                for line in new_lines[j1:j2]:
-                    right_rows.append((line, "equal"))
-            elif tag == "replace":
-                self._append_replace_block(
-                    left_rows, right_rows,
-                    old_lines[i1:i2], new_lines[j1:j2],
-                )
-            elif tag == "delete":
-                for line in old_lines[i1:i2]:
-                    left_rows.append((line, "delete"))
-                    right_rows.append(("", "pad"))
-            elif tag == "insert":
-                for line in new_lines[j1:j2]:
-                    left_rows.append(("", "pad"))
-                    right_rows.append((line, "insert"))
+        # for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        #     if tag == "equal":
+        #         for line in old_lines[i1:i2]:
+        #             left_rows.append((line, "equal"))
+        #         for line in new_lines[j1:j2]:
+        #             right_rows.append((line, "equal"))
+        #     elif tag == "replace":
+        #         self._append_replace_block(
+        #             left_rows, right_rows,
+        #             old_lines[i1:i2], new_lines[j1:j2],
+        #         )
+        #     elif tag == "delete":
+        #         for line in old_lines[i1:i2]:
+        #             left_rows.append((line, "delete"))
+        #             right_rows.append(("", "pad"))
+        #     elif tag == "insert":
+        #         for line in new_lines[j1:j2]:
+        #             left_rows.append(("", "pad"))
+        #             right_rows.append((line, "insert"))
 
-        # Change rows = any row that is not pure equal on both sides
-        change_rows = []
-        for idx, ((lt, ltag), (rt, rtag)) in enumerate(zip(left_rows, right_rows)):
-            if ltag != "equal" or rtag != "equal":
-                change_rows.append(idx)
+        # # Change rows = any row that is not pure equal on both sides
+        # change_rows = []
+        # for idx, ((lt, ltag), (rt, rtag)) in enumerate(zip(left_rows, right_rows)):
+        #     if ltag != "equal" or rtag != "equal":
+        #         change_rows.append(idx)
 
+        # self._diff_full_left = left_rows
+        # self._diff_full_right = right_rows
+        # self._diff_change_rows = change_rows
+        # self._diff_nav_index = -1
+        # self._apply_diff_view()
+        left_rows, right_rows, change_rows = build_diff_rows(
+        old, new, self._diff_ignore_case.get(), self._diff_ignore_ws.get())
         self._diff_full_left = left_rows
         self._diff_full_right = right_rows
         self._diff_change_rows = change_rows
@@ -3020,7 +3136,8 @@ class SPFileGenerator:
         )
         self._set_diff_text(self.diff_left, left_view)
         self._set_diff_text(self.diff_right, right_view)
-        paint_inline(self.diff_left, self.diff_right, left_view, right_view)
+        paint_inline(self.diff_left, self.diff_right, left_view, right_view,
+                self._diff_ignore_case.get(), self._diff_ignore_ws.get())
         self.diff_search.refresh(jump=False)
 
     def _diff_hunks(self):
