@@ -423,7 +423,7 @@ def resource_path(relative_path):
 
 
 CONFIG_FILE = os.path.join(resource_base_dir(), "sp_generator_config.json")
-CONFIG_KEYS = ("crf_root", "crf_number", "crf_numbers", "sit_folder", "sample_urls", "script_folder", "recent_sps", "mutes", "sp_order", "beyond_compare_path")
+CONFIG_KEYS = ("crf_root", "crf_number", "crf_numbers", "sit_folder", "sample_urls", "script_folder", "recent_sps", "mutes", "sp_order", "beyond_compare_path", "holds")
 
 def load_config():
     try:
@@ -441,7 +441,7 @@ def load_config():
                         result[k] = [data["last_sample_url"].strip()]
                     else:
                         result[k] = []
-                elif k in ("mutes", "sp_order"):
+                elif k in ("mutes", "sp_order", "holds"):
                     result[k] = v if isinstance(v, dict) else {}
                 elif isinstance(v, str):
                     result[k] = v
@@ -569,17 +569,23 @@ def find_crf_folder(crf_root, crf_number):
         )
     return matches[0]
 
+def sp_file(folder, sp_name):
+    """Path of <sp>.sql, or <sp>_modified.sql if only that exists."""
+    exact = os.path.join(folder, sp_name + ".sql")
+    modified = os.path.join(folder, sp_name + "_modified.sql")
+    return modified if not os.path.isfile(exact) and os.path.isfile(modified) else exact
+
 def find_sp_elsewhere(crf_root, sp_name):
-    """[(crf_folder, script_folder)] whose scripts folder holds <sp_name>.sql, newest file first."""
+    """[(parent_folder, script_folder)] at any depth holding <sp_name>.sql, newest file first."""
     hits = []
-    try:
-        for folder in os.listdir(crf_root):
-            for sf in SCRIPT_FOLDERS:
-                path = os.path.join(crf_root, folder, sf, sp_name + ".sql")
-                if os.path.isfile(path):
-                    hits.append((os.path.getmtime(path), os.path.join(crf_root, folder), sf))
-    except OSError:
-        pass
+    folders = {f.lower(): f for f in SCRIPT_FOLDERS}
+    for dirpath, dirs, _files in os.walk(crf_root):
+        sf = folders.get(os.path.basename(dirpath).lower())
+        if sf:
+            dirs[:] = []      # don't go into Backup
+            path = sp_file(dirpath, sp_name)
+            if os.path.isfile(path):
+                hits.append((os.path.getmtime(path), os.path.dirname(dirpath), sf))
     return [(c, s) for _t, c, s in sorted(hits, reverse=True)]
 
 def list_sql(folder):
@@ -1368,6 +1374,8 @@ class SPFileGenerator:
         self.recent_sps = list(cfg.get("recent_sps") or [])
         self.mutes = cfg.get("mutes") or {}   # {crf folder: [muted sp names]}
         self.sp_order = cfg.get("sp_order") or {}   # {crf folder: [sp names, first to last]}
+        self.holds = cfg.get("holds") or {}   # {crf folder: [held sp names]}
+        self.show_held = tk.BooleanVar(value=True)
         self.bc_path = cfg.get("beyond_compare_path", "")
         # When True and is_new: on Generate, use SP name from Modified tab content
         # and rename the on-disk file (replace old filename with the new name).
@@ -1401,6 +1409,7 @@ class SPFileGenerator:
                 "recent_sps": self.recent_sps[:MAX_RECENT_SPS],
                 "mutes": self.mutes,
                 "sp_order": self.sp_order,
+                "holds": self.holds,
                 "beyond_compare_path": self.bc_path,
             })
         except OSError:
@@ -1439,7 +1448,12 @@ class SPFileGenerator:
         path = os.path.normpath(self.sit_folder_var.get().strip())
         if os.path.basename(path) in SCRIPT_FOLDERS:
             path = os.path.dirname(path)
-        return os.path.basename(path).lower()
+        # return os.path.basename(path).lower()
+        try:
+            rel = os.path.relpath(path, self.crf_root_var.get().strip())
+        except ValueError:      # different drive
+            rel = ".."
+        return (os.path.basename(path) if rel.startswith("..") else rel).lower()
 
     def is_muted(self, sp_name):
         return sp_name.lower() in self.mutes.get(self._mute_crf_key(), [])
@@ -1452,6 +1466,26 @@ class SPFileGenerator:
         else:
             self.mutes.pop(key, None)
         self.save_settings()
+
+    # ---- hold / not deployed (per CRF + SP) ----
+    def is_held(self, sp_name):
+        return sp_name.lower() in self.holds.get(self._mute_crf_key(), [])
+
+    def toggle_hold(self, sp_name):
+        key = self._mute_crf_key()
+        sps = set(self.holds.get(key, [])) ^ {sp_name.lower()}
+        if sps:
+            self.holds[key] = sorted(sps)
+        else:
+            self.holds.pop(key, None)
+        self.save_settings()
+        self.update_hold_label()
+
+    def update_hold_label(self):
+        if self.is_held(clean_sp_name(self.sp_name_var.get())):
+            self.hold_lbl.grid()
+        else:
+            self.hold_lbl.grid_remove()    
 
     # ---- unsaved changes ----
     def _tab_state(self):
@@ -1555,12 +1589,16 @@ class SPFileGenerator:
             if not with_backup and rel.split(os.sep)[0] == "Backup":
                 continue
             for f in files:
+                stem, ext = os.path.splitext(f)
+                if ext.lower() == ".sql" and self.is_held(re.sub(r"_old$", "", stem, flags=re.I)):
+                    continue
                 pairs.append((os.path.join(dirpath, f), os.path.normpath(os.path.join(dst, rel, f))))
         return pairs
 
     def compare_script_folders(self, src, dst):
         """Compare two Scripts folders: dst (e.g. SIT) is 'old' on the left, src (e.g. Dev) is 'new' on the right."""
         a, b = list_sql(src), list_sql(dst)
+        a, b = ({n: p for n, p in d.items() if not self.is_held(n[:-4])} for d in (a, b))
         src_name, dst_name = os.path.basename(src), os.path.basename(dst)
         diff, only_src, only_dst, same = [], [], [], []
         try:
@@ -1637,12 +1675,17 @@ class SPFileGenerator:
             new = sum(not os.path.exists(d) for _s, d in pairs)
             same = sum(os.path.isfile(d) and filecmp.cmp(s, d, shallow=False) for s, d in pairs)
             a, b = list_sql(src), list_sql(dst)
+            a, b = ({n: p for n, p in d.items() if not self.is_held(n[:-4])} for d in (a, b))
             info.config(text=(
                 "Copy: %d file(s) - %d new, %d will be overwritten, %d already identical\n"
                 "Compare: %d common SQL file(s), %d only in %s, %d only in %s"
                 % (len(pairs), new, len(pairs) - new - same, same,
                    len(set(a) & set(b)), len(set(a) - set(b)), src_name, len(set(b) - set(a)), target)
             ))
+
+            held = [n[:-4] for n in list_sql(src) if self.is_held(n[:-4])]
+            if held:
+                info.config(text=info.cget("text") + "\nOn hold, skipped: %d\n%s" % (len(held), "\n".join(held)))
 
         target_var.trace_add("write", refresh)
         backup_var.trace_add("write", refresh)
@@ -1765,6 +1808,8 @@ class SPFileGenerator:
             if not low.endswith(".sql") or low.endswith("_old.sql"):
                 continue
             new_path = os.path.join(output_dir, name)
+            if self.is_held(name[:-4]):
+                continue
             if not os.path.isfile(new_path):
                 continue
             backup_path = os.path.join(backup_dir, name)
@@ -1854,6 +1899,9 @@ class SPFileGenerator:
         make_button(top, "Open SP Files", self.open_sp_files, COLOR_TEAL, bold=True, pady=6).grid(
             row=3, column=2, sticky="ew", padx=(10, 0), pady=5
         )
+        make_button(top, "Other Versions", self.open_other_versions, COLOR_PURPLE, pady=4).grid(
+            row=4, column=2, sticky="ew", padx=(10, 0), pady=(10, 2)
+        )
 
         make_check(
             top,
@@ -1873,6 +1921,12 @@ class SPFileGenerator:
         )
         self.rename_cb.grid(row=5, column=1, sticky="w", pady=(0, 0))
         self.rename_cb.grid_remove()  # hidden until an existing New SP is loaded
+        self.hold_lbl = tk.Label(top, text="ON HOLD", font=(FONT, 9, "bold"),
+                                 bg="#fef3c7", fg="#9a3412", padx=8, pady=2)
+        self.hold_lbl.grid(row=4, column=0, sticky="w", pady=(10, 2))
+        for var in (self.sp_name_var, self.sit_folder_var):
+            var.trace_add("write", lambda *_: self.update_hold_label())
+        self.update_hold_label()
 
         # make_field_label(top, "Scripts Folder").grid(row=6, column=0, sticky="w", padx=(0, 14), pady=(8, 0))
         # folder_row = tk.Frame(top, bg=COLOR_CARD)
@@ -2004,6 +2058,8 @@ class SPFileGenerator:
 
         bind_select_all(self.modified_text)
         bind_select_all(self.backup_text)
+
+        self.backup_text.bind("<<Paste>>", lambda _e: self.root.after_idle(self.on_backup_paste))
 
         for text, mode in (("All", "all"), ("Diffs", "diffs")):
             make_chip(mode_row, text, self._diff_mode, mode, self._apply_diff_view).pack(side="left", padx=(0, 6))
@@ -2152,6 +2208,26 @@ class SPFileGenerator:
             if current in SCRIPT_FOLDERS:
                 self.script_folder_var.set(current)
 
+    def offer_remove_crf(self, crf, message):
+        """CRF folder not found: offer to drop it from the recent CRF list."""
+        remaining = [c for c in self.crf_numbers if c.lower() != crf.lower()]
+        # not in the list (typo), or CRF root itself is unavailable: just report it
+        if len(remaining) == len(self.crf_numbers) or not os.path.isdir(self.crf_root_var.get().strip()):
+            messagebox.showerror("CRF Folder Not Found", message)
+            return
+        if not messagebox.askyesno(
+            "CRF Folder Not Found",
+            message + "\n\nRemove " + crf + " from the recent CRF list?",
+            icon="warning",
+        ):
+            return
+        self.crf_numbers = remaining
+        self.crf_combo["values"] = remaining
+        self.crf_var.set("")
+        if not os.path.isdir(self.sit_folder_var.get().strip()):
+            self.sit_folder_var.set("")
+        self.save_settings()
+        
     def resolve_sit_folder(self):
         crf = self.crf_var.get().strip()
         if not crf:
@@ -2160,11 +2236,20 @@ class SPFileGenerator:
 
         try:
             crf_folder = find_crf_folder(self.crf_root_var.get().strip(), crf)
+        except FileNotFoundError as ex:
+            self.offer_remove_crf(crf, str(ex))
+            return
         except Exception as ex:
             messagebox.showerror("CRF Folder Not Found", str(ex))
             return
 
         self.remember_crf_number(crf)
+
+        current = self.sit_folder_var.get().strip()
+        parent = os.path.dirname(current)
+        if os.path.basename(current) in SCRIPT_FOLDERS and \
+                os.path.normcase(parent).startswith(os.path.normcase(crf_folder) + os.sep):
+            crf_folder = parent
 
         target = os.path.join(crf_folder, self.script_folder_var.get())
         if not os.path.isdir(target):
@@ -2194,6 +2279,19 @@ class SPFileGenerator:
             self.rename_cb.grid_remove()
             self.rename_from_script_var.set(False)
 
+    def on_backup_paste(self):
+        """Pasting a backup means the SP is not new: untick New SP and tell the user."""
+        if not self.is_new_var.get() or not self.backup_text.get("1.0", "end-1c").strip():
+            return
+        self.is_new_var.set(False)
+        self.on_new_toggle()   # hides the rename checkbox
+        self.refresh_diff()
+        messagebox.showinfo(
+            "New SP Unchecked",
+            "Backup content was pasted, so \"New SP\" has been unchecked.\n\n"
+            "Click Update SQL Files to save the Backup file.",
+        )
+
     def set_update_mode(self, update):
         """'Update SQL Files' while editing existing files, 'Generate SQL Files' otherwise."""
         self.generate_button.config(text="Update SQL Files" if update else "Generate SQL Files")
@@ -2204,12 +2302,14 @@ class SPFileGenerator:
 
     def switch_to_crf_folder(self, crf_folder, script_folder):
         """Point CRF Number, Scripts Folder and Output Scripts Folder at an existing location."""
-        name = os.path.basename(crf_folder)
+        # name = os.path.basename(crf_folder)
+        root = self.crf_root_var.get().strip()
+        name = os.path.relpath(crf_folder, root).split(os.sep)[0]
         m = re.match(r"[A-Za-z]+-\d+", name)
         crf = m.group(0) if m else name
         try:    # use the short CRF number only if it resolves to this same folder
             same = os.path.normcase(find_crf_folder(self.crf_root_var.get().strip(), crf)) \
-                == os.path.normcase(crf_folder)
+                == os.path.normcase(os.path.join(root, name))
         except Exception:
             same = False
         if not same:
@@ -2241,7 +2341,8 @@ class SPFileGenerator:
         tree.column("folder", width=130, anchor="w", stretch=False)
         tree.pack(fill="both", expand=True)
         for i, (crf_folder, script_folder) in enumerate(hits):
-            tree.insert("", "end", iid=str(i), values=(os.path.basename(crf_folder), script_folder))
+            # tree.insert("", "end", iid=str(i), values=(os.path.basename(crf_folder), script_folder))
+            tree.insert("", "end", iid=str(i), values=(os.path.relpath(crf_folder, self.crf_root_var.get().strip()), script_folder))
         tree.selection_set("0")
         tree.focus("0")
 
@@ -2271,14 +2372,40 @@ class SPFileGenerator:
         self.root.wait_window(win)
         return chosen[0]
 
+    def open_other_versions(self):
+        """List this SP in other folders and switch to the chosen one."""
+        sp_name = clean_sp_name(self.sp_name_var.get())
+        if not sp_name:
+            messagebox.showwarning("SP Name Required", "Enter the stored procedure name.")
+            return
+
+        def norm(path):
+            return os.path.normcase(os.path.normpath(path))
+
+        current = norm(self.sit_folder_var.get().strip())
+        hits = [(c, s) for c, s in find_sp_elsewhere(self.crf_root_var.get().strip(), sp_name)
+                if norm(os.path.join(c, s)) != current]
+        if not hits:
+            messagebox.showinfo("Other Versions", "No other version of " + sp_name + " was found.")
+            return
+
+        pick = self.choose_sp_location(
+            "Other versions of " + sp_name + " (newest file first).\n\n"
+            "Select one and click Switch & Open, or click Stay Here.", hits)
+        if pick and self.confirm_discard():
+            self.mark_clean()       # already confirmed, so don't ask twice
+            self.switch_to_crf_folder(*pick)
+            self.open_sp_files()
+
     def open_sp_files(self):
         output_dir = self.sit_folder_var.get().strip()
-        if not output_dir or not os.path.isdir(output_dir):
-            messagebox.showwarning(
-                "Output Folder Required",
-                "Enter a CRF number and click Find CRF Scripts Folder first.",
-            )
-            return
+        # if not output_dir or not os.path.isdir(output_dir):
+        #     messagebox.showwarning(
+        #         "Output Folder Required",
+        #         "Enter a CRF number and click Find CRF Scripts Folder first.",
+        #     )
+        #     return
+        has_folder = os.path.isdir(output_dir)
 
         sp_name = clean_sp_name(self.sp_name_var.get())
         if not sp_name:
@@ -2287,12 +2414,14 @@ class SPFileGenerator:
         
         if not self.confirm_discard():
             if self._opened_sp_path:   # put the name back so it matches the tabs
-                self.sp_name_var.set(os.path.splitext(os.path.basename(self._opened_sp_path))[0])
+                name = os.path.splitext(os.path.basename(self._opened_sp_path))[0]
+                self.sp_name_var.set(re.sub(r"_modified$", "", name, flags=re.I))
             return
         
         self.sp_name_var.set(sp_name)
 
-        modified_path = os.path.join(output_dir, sp_name + ".sql")
+        # modified_path = os.path.join(output_dir, sp_name + ".sql")
+        modified_path = sp_file(output_dir, sp_name)
         backup_path = os.path.join(output_dir, "Backup", sp_name + ".sql")
 
         self.modified_text.delete("1.0", tk.END)
@@ -2303,13 +2432,14 @@ class SPFileGenerator:
         self.rename_from_script_var.set(False)
         self.rename_cb.grid_remove()
 
-        if not os.path.isfile(modified_path):
+        if not has_folder or not os.path.isfile(modified_path):
+            where = output_dir if has_folder else "(Output Scripts Folder is blank or missing)"
             hits = find_sp_elsewhere(self.crf_root_var.get().strip(), sp_name)
             if hits:
                 pick = self.choose_sp_location(
-                    "No file found for " + sp_name + " in:\n\n" + output_dir
+                    "No file found for " + sp_name + " in:\n\n" + where
                     + "\n\nIt exists in the location(s) below. Select one and click Switch & Open, "
-                    "or click Stay Here to paste the scripts and create it in the current folder.",
+                    "or click Stay Here.",
                     hits,
                 )
                 if pick:
@@ -2318,8 +2448,9 @@ class SPFileGenerator:
                 return
             messagebox.showwarning(
                 "SP Not Found",
-                "No file found for " + sp_name + " in:\n\n" + output_dir
-                + "\n\nPaste the scripts in the tabs and click Update SQL Files to create it.",
+                "No file found for " + sp_name + " in:\n\n" + where
+                + ("\n\nPaste the scripts in the tabs and click Generate SQL Files to create it."
+                   if has_folder else "\n\nIt was not found in any CRF folder either."),
             )
             return
     
@@ -2408,7 +2539,8 @@ class SPFileGenerator:
 
         targets = [
             path for path in (
-                os.path.join(output_dir, sp_name + ".sql"),
+                # os.path.join(output_dir, sp_name + ".sql"),
+                sp_file(output_dir, sp_name),
                 os.path.join(output_dir, "Backup", sp_name + ".sql"),
             ) if os.path.isfile(path)
         ]
@@ -2476,15 +2608,17 @@ class SPFileGenerator:
         table.pack(fill="both", expand=True, padx=14, pady=(0, 8))
 
         tree = ttk.Treeview(
-            table, columns=("name", "status", "mute"), show="headings",
+            table, columns=("name", "status", "mute", "hold"), show="headings",
             style="SP.Treeview", selectmode="extended",
         )
         tree.heading("name", text="SP Name", anchor="w")
         tree.heading("status", text="Status", anchor="w")
-        tree.heading("mute", text="Mute All Warnings & Errors")
+        tree.heading("mute", text="Mute Warnings & Errors")
+        tree.heading("hold", text="Hold (Not Deployed)")
         tree.column("name", width=360, anchor="w")
         tree.column("status", width=110, anchor="w", stretch=False)
         tree.column("mute", width=220, anchor="center", stretch=False)
+        tree.column("hold", width=170, anchor="center", stretch=False)
 
         scroll = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -2492,15 +2626,64 @@ class SPFileGenerator:
         scroll.pack(side="right", fill="y")
 
         tree.tag_configure("error", foreground="#dc2626")
-        for name, status in rows:
-            mark = "☑" if self.is_muted(name) else "☐"
-            tree.insert("", "end", values=(name, status, mark), tags=("error",) if status == "Error" else ())
+        tree.tag_configure("hold", foreground=COLOR_MUTED)
+
+        boxes = {}      # (row id, column) -> checkbox laid over that cell
+
+        def toggle_and_refresh(toggle, name):
+            toggle(name)
+            win.destroy()
+            self.root.after_idle(self.verify_files)
+
+        def place_boxes():
+            if not tree.winfo_exists():
+                return
+            for (iid, column), box in boxes.items():
+                cell = tree.bbox(iid, column)       # empty when scrolled out of view
+                if cell:
+                    x, y, w, h = cell
+                    box.place(x=x + w // 2 - 32, y=y + (h - ModernCheck.S) // 2,
+                              width=ModernCheck.S, height=ModernCheck.S)
+                else:
+                    box.place_forget()
+
+        def refresh_boxes(*_):
+            tree.after_idle(place_boxes)
+
+        def fill():
+            tree.delete(*tree.get_children())
+            for box in boxes.values():
+                box.destroy()
+            boxes.clear()
+            for name, status in rows:
+                held = self.is_held(name)
+                if status == "On Hold" and not self.show_held.get():
+                    continue
+                muted = self.is_muted(name)
+                tags = ("error",) if status == "Error" else ("hold",) if held else ()
+                iid = tree.insert("", "end", tags=tags, values=(
+                    name, status, "⚠̸" if muted else "⚠", "Ⅱ"))
+                for column, on, toggle in (("#3", muted, self.toggle_mute), ("#4", held, self.toggle_hold)):
+                    box = ModernCheck(tree, "", tk.BooleanVar(value=on),
+                                      lambda t=toggle, n=name: toggle_and_refresh(t, n))
+                    box.label.pack_forget()
+                    box.canvas.bind("<MouseWheel>",
+                                    lambda e: tree.yview_scroll(-e.delta // 120, "units"))
+                    boxes[(iid, column)] = box
+            refresh_boxes()
+
+        tree.configure(yscrollcommand=lambda a, b: (scroll.set(a, b), refresh_boxes()))
+        tree.bind("<Configure>", refresh_boxes, add="+")
+        tree.bind("<ButtonRelease-1>", refresh_boxes, add="+")     # after a column resize
+        fill()
 
         def on_click(event):
             iid = tree.identify_row(event.y)
-            if not iid or tree.identify_column(event.x) != "#3":
+            column = tree.identify_column(event.x)
+            if not iid or column not in ("#3", "#4"):
                 return None
-            self.toggle_mute(tree.item(iid, "values")[0])
+            toggle = self.toggle_mute if column == "#3" else self.toggle_hold
+            toggle(tree.item(iid, "values")[0])
             win.destroy()
             self.root.after_idle(self.verify_files)   # re-run so the notes and statuses refresh
             return "break"
@@ -2544,9 +2727,11 @@ class SPFileGenerator:
         btns.pack(fill="x", padx=14, pady=(0, 14))
         make_button(btns, "Close", win.destroy, COLOR_ACCENT).pack(side="right")
         make_button(btns, "Copy", copy, COLOR_TEAL).pack(side="right", padx=(0, 8))
+        if any(status == "On Hold" for _name, status in rows):
+            make_chip(btns, "Show On Hold", self.show_held, command=fill).pack(side="left")
 
         # Center on the screen
-        w, h = 760, 460 + (170 if notes else 0)
+        w, h = 930, 460 + (170 if notes else 0)
         x = (win.winfo_screenwidth() - w) // 2
         y = (win.winfo_screenheight() - h) // 2
         win.geometry("{}x{}+{}+{}".format(w, h, x, y))
@@ -2620,6 +2805,9 @@ class SPFileGenerator:
                     warnings.extend(label + ": " + s for s in risky_statements(text))
 
         scripts_names, backup_names = names_by_tag[scripts_tag], names_by_tag["Backup"]
+        held_sps = sorted((n for n in scripts_names | backup_names if self.is_held(n)), key=str.lower)
+        scripts_names -= set(held_sps)
+        backup_names -= set(held_sps)
         new_sps = sorted(scripts_names - backup_names, key=str.lower)
         orphan_sps = sorted(backup_names - scripts_names, key=str.lower)
         both = sorted(scripts_names & backup_names, key=str.lower)
@@ -2652,18 +2840,20 @@ class SPFileGenerator:
         #     )
         #     return
 
-
+        if held_sps:
+            old_note = "\nOn Hold: " + str(len(held_sps)) + old_note
 
         rows = (
             [(n, "New") for n in new_sps]
             + [(n, "Modified") for n in modified_sps]
             + [(n, "Unchanged") for n in unchanged_sps]
             + [(n, "Orphan Backup") for n in orphan_sps]
+            + [(n, "On Hold") for n in held_sps]
         )
 
         if problems:
             bad = [
-                n for n in sorted(scripts_names | backup_names, key=str.lower)
+                n for n in sorted(scripts_names | backup_names | set(held_sps), key=str.lower)
                 if any(p.startswith((scripts_tag + "\\" + n + ".sql:", "Backup\\" + n + ".sql:"))
                        for p in problems)
             ]
@@ -2769,6 +2959,18 @@ class SPFileGenerator:
                 messagebox.showwarning("Invalid Input", str(ex), parent=win)
                 return
 
+            held = {}
+            for u in urls:
+                name = re.split(r"[?#]", u)[0].rsplit("/", 1)[-1][:-4]
+                if self.is_held(name):
+                    held[u] = name
+            if held and not messagebox.askyesno(
+                "SP On Hold",
+                "These SPs are on hold:\n\n" + "\n".join(held.values()) + "\n\nInclude them anyway?",
+                icon="error", default="no", parent=win,
+            ):
+                urls = [u for u in urls if u not in held]
+
             lines = []
             if include_scripts_var.get():
                 # Scripts / DeploymentQueries URL (CRF Number from main window, CRF Name from this dialog)
@@ -2860,6 +3062,7 @@ class SPFileGenerator:
         if problems and not messagebox.askyesno(
             "SP Name Mismatch",
             "\n".join(problems) + "\n\nYou may have copied the wrong file. Write the files anyway?",
+            icon="error", default="no",
         ):
             return
 
@@ -2872,7 +3075,8 @@ class SPFileGenerator:
                 self.notebook.select(1)
                 return
 
-        modified_path = os.path.join(output_dir, sp_name + ".sql")
+        # modified_path = os.path.join(output_dir, sp_name + ".sql")
+        modified_path = sp_file(output_dir, sp_name)
         backup_dir = os.path.join(output_dir, "Backup")
         backup_path = os.path.join(backup_dir, sp_name + ".sql")
 
