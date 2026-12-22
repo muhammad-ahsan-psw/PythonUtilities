@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import filecmp
+import time
 from tkinter import filedialog, messagebox, ttk, font as tkfont
 from PIL import Image, ImageDraw, ImageTk
 
@@ -100,8 +101,8 @@ def make_field_label(parent, text, bold=True, size=10, fg=COLOR_TEXT, bg=COLOR_C
     )
 
 
-def make_check(parent, text, variable, command=None, fg=COLOR_TEXT):
-    return ModernCheck(parent, text, variable, command, fg)
+def make_check(parent, text, variable, command=None, fg=COLOR_TEXT, bold=True):
+    return ModernCheck(parent, text, variable, command, fg, bold)
 
 def make_card(parent, title):
     card = tk.Frame(parent, bg=COLOR_CARD, highlightthickness=1, highlightbackground=COLOR_BORDER)
@@ -154,13 +155,13 @@ class ModernCheck(tk.Frame):
     """Rounded checkbox like the reference image."""
     S = 18
 
-    def __init__(self, parent, text, variable, command=None, fg=COLOR_TEXT):
+    def __init__(self, parent, text, variable, command=None, fg=COLOR_TEXT, bold=True):
         super().__init__(parent, bg=COLOR_CARD, cursor="hand2")
         self.variable, self.command, self.hover = variable, command, False
         self.canvas = tk.Canvas(self, width=self.S, height=self.S, bg=COLOR_CARD,
                                 highlightthickness=0, bd=0)
         self.canvas.pack(side="left")
-        self.label = tk.Label(self, text=text, font=(FONT, 10, "bold"), bg=COLOR_CARD, fg=fg)
+        self.label = tk.Label(self, text=text, font=(FONT, 10, "bold" if bold else "normal"), bg=COLOR_CARD, fg=fg)
         self.label.pack(side="left", padx=(10, 0))
         for w in (self, self.canvas, self.label):
             w.bind("<Button-1>", self._toggle)
@@ -461,7 +462,7 @@ def resource_path(relative_path):
 
 
 CONFIG_FILE = os.path.join(resource_base_dir(), "sp_generator_config.json")
-CONFIG_KEYS = ("crf_root", "crf_number", "crf_numbers", "sit_folder", "sample_urls", "script_folder", "recent_sps", "mutes", "sp_order", "beyond_compare_path", "holds")
+CONFIG_KEYS = ("crf_root", "crf_number", "crf_numbers", "sit_folder", "sample_urls", "script_folder", "recent_sps", "mutes", "sp_order", "beyond_compare_path", "holds", "sps_order_off")
 
 def load_config():
     try:
@@ -479,7 +480,7 @@ def load_config():
                         result[k] = [data["last_sample_url"].strip()]
                     else:
                         result[k] = []
-                elif k in ("mutes", "sp_order", "holds"):
+                elif k in ("mutes", "sp_order", "holds", "sps_order_off"):
                     result[k] = v if isinstance(v, dict) else {}
                 elif isinstance(v, str):
                     result[k] = v
@@ -758,6 +759,26 @@ def syntax_problems(sql_text):
     if opens != closes:
         issues.append("BEGIN/CASE vs END count mismatch (%d vs %d)" % (opens, closes))
     return issues
+
+def copy_html_links(urls):
+    """Put URLs on the clipboard as HTML hyperlinks (plus plain text fallback) so Outlook keeps them as links."""
+    import html as _html
+    import win32clipboard
+    fragment = "<br>".join('<a href="%s">%s</a>' % (_html.escape(u, quote=True), _html.escape(u)) for u in urls)
+    body = "<html><body><!--StartFragment-->" + fragment + "<!--EndFragment--></body></html>"
+    head = "Version:0.9\r\nStartHTML:%010d\r\nEndHTML:%010d\r\nStartFragment:%010d\r\nEndFragment:%010d\r\n"
+    hlen = len(head % (0, 0, 0, 0))
+    b = body.encode("utf-8")
+    start_frag = hlen + len(body[:body.index("<!--StartFragment-->") + 20].encode("utf-8"))
+    end_frag = hlen + len(body[:body.index("<!--EndFragment-->")].encode("utf-8"))
+    data = (head % (hlen, hlen + len(b), start_frag, end_frag)).encode("utf-8") + b
+    win32clipboard.OpenClipboard()
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32clipboard.RegisterClipboardFormat("HTML Format"), data)
+        win32clipboard.SetClipboardData(win32clipboard.CF_UNICODETEXT, "\r\n".join(urls))
+    finally:
+        win32clipboard.CloseClipboard()
 
 
 _STMT_END = frozenset((
@@ -1162,6 +1183,15 @@ class CompareWindow(tk.Toplevel):
         self.status_lbl = tk.Label(inner, font=(FONT, 9, "bold"), bg=COLOR_CARD, fg=COLOR_MUTED)
         self.status_lbl.pack(side="left", padx=(12, 0))
 
+         # Counts, same format as the Generate URLs popup
+        new_n = sum(1 for _n, o, _w in self.items if not o.strip())
+        same_n = sum(1 for _n, o, w in self.items if o.strip() and normalize_sql(o) == normalize_sql(w))
+        mod_n = len(self.items) - new_n - same_n
+        tk.Label(
+            inner, font=(FONT, 9, "bold"), bg=COLOR_CARD, fg=COLOR_MUTED,
+            text="Total: %d    New: %d    Modified: %d    Unchanged: %d" % (len(self.items), new_n, mod_n, same_n),
+        ).pack(side="left", padx=(24, 0))
+
         self.fs_btn = make_button(inner, "Full Screen (F11)", self.toggle_fullscreen,
                                   COLOR_TEAL, pady=4, padx=10, font_size=9)
         self.fs_btn.pack(side="right")
@@ -1449,6 +1479,7 @@ class SPFileGenerator:
         self.mutes = cfg.get("mutes") or {}   # {crf folder: [muted sp names]}
         self.sp_order = cfg.get("sp_order") or {}   # {crf folder: [sp names, first to last]}
         self.holds = cfg.get("holds") or {}   # {crf folder: [held sp names]}
+        self.sps_order_off = cfg.get("sps_order_off") or {}   # {crf folder: True when the custom order is switched off}
         self.show_held = tk.BooleanVar(value=True)
         self.bc_path = cfg.get("beyond_compare_path", "")
         # When True and is_new: on Generate, use SP name from Modified tab content
@@ -1484,6 +1515,7 @@ class SPFileGenerator:
                 "mutes": self.mutes,
                 "sp_order": self.sp_order,
                 "holds": self.holds,
+                "sps_order_off": self.sps_order_off,
                 "beyond_compare_path": self.bc_path,
             })
         except OSError:
@@ -1697,6 +1729,128 @@ class SPFileGenerator:
             return
         CompareWindow(self, items, 0, titles=(dst_name, src_name))
 
+    def _swap_plan(self, src, dst, with_backup):
+        """{sp name: [(src_file, dst_file), ...]} for SPs that differ between the two Scripts folders.
+        A side that has no file is still listed, so swapping moves the file across."""
+        names = {}
+        for folder in (src, dst):
+            for n in list_sql(folder):
+                base = re.sub(r"_modified$", "", n[:-4], flags=re.I)
+                names.setdefault(base.lower(), base)
+        plan = {}
+        for base in names.values():
+            if self.is_held(base):
+                continue
+            a, b = sp_file(src, base), sp_file(dst, base)
+            # keep the file name when the other side has no file
+            if not os.path.isfile(a):
+                a = os.path.join(src, os.path.basename(b))
+            if not os.path.isfile(b):
+                b = os.path.join(dst, os.path.basename(a))
+            pairs = [(a, b)]
+            if with_backup:
+                pairs.append(tuple(os.path.join(f, "Backup", base + ".sql") for f in (src, dst)))
+            pairs = [(x, y) for x, y in pairs
+                     if (os.path.isfile(x) or os.path.isfile(y))
+                     and not (os.path.isfile(x) and os.path.isfile(y) and filecmp.cmp(x, y, shallow=False))]
+            if pairs:
+                plan[base] = pairs
+        return plan
+
+    @staticmethod
+    def _swap_files(a, b):
+        """Exchange two files (or move the only existing one). File dates travel with the content."""
+        has_a, has_b = os.path.isfile(a), os.path.isfile(b)
+        os.makedirs(os.path.dirname(a), exist_ok=True)
+        os.makedirs(os.path.dirname(b), exist_ok=True)
+        if has_a and has_b:
+            tmp = a + ".swaptmp"
+            os.replace(a, tmp)
+            os.replace(b, a)
+            os.replace(tmp, b)
+        elif has_a:
+            os.replace(a, b)
+        elif has_b:
+            os.replace(b, a)
+
+    def open_swap_dialog(self, src, dst, with_backup):
+        """Pick SPs and exchange their files between two Scripts folders."""
+        plan = self._swap_plan(src, dst, with_backup)
+        src_name, dst_name = os.path.basename(src), os.path.basename(dst)
+        if not plan:
+            messagebox.showinfo("Swap Scripts", "No differences between " + src_name + " and " + dst_name + ".")
+            return
+
+        def mtime(path):
+            return os.path.getmtime(path) if os.path.isfile(path) else 0
+
+        def stamp(path):
+            return time.strftime("%d-%b-%Y %H:%M", time.localtime(mtime(path))) if mtime(path) else "(no file)"
+
+        win = tk.Toplevel(self.root)
+        win.title("Swap Scripts")
+        win.geometry("760x420")
+        win.configure(bg=COLOR_BG)
+        win.transient(self.root)
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+        tk.Label(
+            win, text="Select the SPs to swap between " + src_name + " and " + dst_name
+                      + " (Ctrl+click for more than one). Newest in " + src_name + " first.",
+            font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT, anchor="w", justify="left", wraplength=720,
+        ).pack(fill="x", padx=14, pady=(14, 6))
+
+        btns = tk.Frame(win, bg=COLOR_BG)
+        btns.pack(side="bottom", fill="x", padx=14, pady=(0, 14))
+
+        tree = ttk.Treeview(win, columns=("name", "src", "dst"), show="headings", selectmode="extended")
+        for col, text, width in (("name", "SP Name", 420), ("src", src_name, 150), ("dst", dst_name, 150)):
+            tree.heading(col, text=text, anchor="w")
+            tree.column(col, width=width, anchor="w", stretch=col == "name")
+        tree.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        # pairs[0] is the script itself unless only the Backup differs
+        order = sorted(plan, key=lambda n: (-mtime(sp_file(src, n)), n.lower()))
+        for name in order:
+            tree.insert("", "end", iid=name, values=(name, stamp(sp_file(src, name)), stamp(sp_file(dst, name))))
+
+        def do_swap():
+            picked = tree.selection()
+            if not picked:
+                messagebox.showinfo("Nothing Selected", "Select one or more SPs first.", parent=win)
+                return
+            pairs = [p for name in picked for p in plan[name]]
+            files = "\n".join(
+                os.path.relpath(a, src) + ("" if os.path.isfile(a) and os.path.isfile(b)
+                                          else "   (moves to %s)" % (dst_name if os.path.isfile(a) else src_name))
+                for a, b in pairs)
+            if not messagebox.askyesno(
+                "Swap Files", "Swap between " + src_name + " and " + dst_name + ":\n\n" + files,
+                icon="warning", parent=win,
+            ) or not self.confirm_discard():
+                return
+            try:
+                for a, b in pairs:
+                    self._swap_files(a, b)
+            except OSError as ex:
+                messagebox.showerror("Swap Failed", str(ex) + "\n\nCheck both folders before retrying.", parent=win)
+                return
+            win.destroy()
+
+            # reload the tabs if the open SP was swapped
+            current = clean_sp_name(self.sp_name_var.get()).lower()
+            if current in (n.lower() for n in picked):
+                self.mark_clean()
+                if os.path.isfile(sp_file(self.sit_folder_var.get().strip(), current)):
+                    self.open_sp_files()
+                else:
+                    self.clear_inputs(notify=False)
+            messagebox.showinfo("Swapped", "%d SP(s) swapped between %s and %s." % (len(picked), src_name, dst_name))
+
+        make_button(btns, "Swap Selected", do_swap, COLOR_ORANGE, bold=True).pack(side="right")
+        make_button(btns, "Cancel", win.destroy, "#64748b").pack(side="right", padx=(0, 8))
+        win.grab_set()
+        tree.focus_set()
+
     def copy_scripts_to(self):
         """Copy every file from the current Scripts Folder (optionally with Backup) into another Scripts Folder of the same CRF."""
         src = self.sit_folder_var.get().strip()
@@ -1797,9 +1951,16 @@ class SPFileGenerator:
             win.destroy()
             self.compare_script_folders(src, dst)
 
+        def do_swap():
+            dst = os.path.join(crf_folder, target_var.get())
+            with_backup = backup_var.get()
+            win.destroy()
+            self.open_swap_dialog(src, dst, with_backup)
+
         btns = tk.Frame(body, bg=COLOR_CARD)
         btns.pack(fill="x", pady=(16, 0))
         make_button(btns, "Compare", do_compare, COLOR_PURPLE).pack(side="left")
+        make_button(btns, "Swap…", do_swap, COLOR_ORANGE).pack(side="left", padx=(8, 0))
         make_button(btns, "Copy", do_copy, COLOR_GREEN, bold=True).pack(side="right")
         make_button(btns, "Cancel", win.destroy, "#64748b").pack(side="right", padx=(0, 8))
         win.bind("<Return>", lambda _e: do_copy())
@@ -1831,12 +1992,18 @@ class SPFileGenerator:
         tk.Label(
             win,
             text="One SP per line. SPs above the  ...  line go first, SPs below it go last.\n"
-                 "All other SPs stay in the default order in the middle.",
+                 "All other SPs are sorted dynamically (New first, related SPs grouped).",
             font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT, anchor="w", justify="left",
         ).pack(fill="x", padx=14, pady=(14, 6))
 
         btns = tk.Frame(win, bg=COLOR_BG)
         btns.pack(side="bottom", fill="x", padx=14, pady=(0, 14))
+
+        use_order_var = tk.BooleanVar(value=not self.sps_order_off.get(key))
+        opt = tk.Frame(win, bg=COLOR_CARD, highlightthickness=1, highlightbackground=COLOR_BORDER)
+        opt.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
+        make_check(opt, "Use this custom order for this CRF (off = dynamic sorting)",
+                   use_order_var, bold=False).pack(anchor="w", padx=10, pady=8)
 
         box = make_code_box(win, wrap=tk.NONE, undo=True)
         box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
@@ -1859,6 +2026,10 @@ class SPFileGenerator:
                 self.sp_order[key] = {"top": top, "bottom": bottom}
             else:
                 self.sp_order.pop(key, None)   # empty = default order
+            if use_order_var.get():
+                self.sps_order_off.pop(key, None)
+            else:
+                self.sps_order_off[key] = True    
             self.save_settings()
             win.destroy()
 
@@ -1900,18 +2071,34 @@ class SPFileGenerator:
         # # Modified SPs first, new SPs below; alphabetical within each group
         # items.sort(key=lambda item: (item[0].endswith("  [New]"), item[0].lower()))
         
-        # Top SPs first, bottom SPs last; the rest in the middle: modified, then new, alphabetical
-        top, bottom = split_sp_order(self.sp_order.get(self._mute_crf_key()))
+        # Pinned SPs (⇅ dialog) first/last; the middle is sorted dynamically:
+        # New SPs, then families containing a New SP, then other families, standalone SPs last
+        crf_key = self._mute_crf_key()
+        if self.sps_order_off.get(crf_key):
+            top, bottom = [], []                      # custom order switched off: fully dynamic
+        else:
+            top, bottom = split_sp_order(self.sp_order.get(crf_key))
         top_idx = {n.lower(): i for i, n in enumerate(top)}
         bottom_idx = {n.lower(): i for i, n in enumerate(bottom)}
+
+        rank = {}                                   # 0 = New, 1 = Modified, 2 = Unchanged
+        for label, old, new in items:
+            base = label.replace("  [New]", "")
+            if label.endswith("  [New]"):
+                rank[base] = 0
+            elif normalize_sql(old) == normalize_sql(new):
+                rank[base] = 2
+            else:
+                rank[base] = 1
+        smart_idx = {n.lower(): i for i, n in enumerate(sort_sp_names(rank))}
 
         def sort_key(item):
             base = item[0].replace("  [New]", "").lower()
             if base in top_idx:
-                return (0, top_idx[base], False, base)
+                return (0, top_idx[base])
             if base in bottom_idx:
-                return (2, bottom_idx[base], False, base)
-            return (1, 0, item[0].endswith("  [New]"), item[0].lower())
+                return (2, bottom_idx[base])
+            return (1, smart_idx[base])
 
         items.sort(key=sort_key)
 
@@ -2549,14 +2736,6 @@ class SPFileGenerator:
                 # No backup file -> single file, treated as a new SP.
                 self.is_new_var.set(True)
                 self.rename_cb.grid()  # show the rename option
-                messagebox.showinfo(
-                    "New SP",
-                    "No Backup file exists for " + sp_name + ".\n\n"
-                    "Opened the single scripts file and marked it as a New SP.\n\n"
-                    "If you change the procedure name inside the Modified tab, check\n"
-                    "\"Rename file to match SP name in Modified tab\" so the file is\n"
-                    "renamed (old file replaced) on Update.",
-                )
                 self.refresh_diff()
         
             self.mark_clean()
@@ -2933,10 +3112,16 @@ class SPFileGenerator:
         if held_sps:
             old_note = "\nOn Hold: " + str(len(held_sps)) + old_note
 
+        # Dynamic order: New first, then related families, standalone SPs last
+        rank = {n: 0 for n in new_sps}
+        rank.update({n: 1 for n in modified_sps})
+        rank.update({n: 2 for n in unchanged_sps})
+        status_of = {n: "New" for n in new_sps}
+        status_of.update({n: "Modified" for n in modified_sps})
+        status_of.update({n: "Unchanged" for n in unchanged_sps})
+
         rows = (
-            [(n, "New") for n in new_sps]
-            + [(n, "Modified") for n in modified_sps]
-            + [(n, "Unchanged") for n in unchanged_sps]
+            [(n, status_of[n]) for n in sort_sp_names(rank)]
             + [(n, "Orphan Backup") for n in orphan_sps]
             + [(n, "On Hold") for n in held_sps]
         )
@@ -3147,6 +3332,16 @@ class SPFileGenerator:
         def copy():
             win.clipboard_clear()
             win.clipboard_append(out_box.get("1.0", "end-1c"))
+
+        def copy_links():
+            urls = [l.strip() for l in out_box.get("1.0", "end-1c").splitlines() if l.strip()]
+            if not urls:
+                messagebox.showinfo("Copy as Links", "Generate URLs first.", parent=win)
+                return
+            try:
+                copy_html_links(urls)
+            except ImportError:
+                messagebox.showerror("Copy as Links", "Run in CMD:  pip install pywin32", parent=win)    
         
         def clear_all():
             sp_box.delete("1.0", tk.END)
@@ -3156,9 +3351,16 @@ class SPFileGenerator:
 
         btns = tk.Frame(body, bg=COLOR_CARD)
         btns.pack(fill="x", pady=(14, 0))
-        make_button(btns, "Clear", clear_all, COLOR_ORANGE, pady=8, padx=18).pack(side="left")
+
+        # Right side: main actions (Generate URLs rightmost)
         make_button(btns, "Generate URLs", run, COLOR_GREEN, bold=True, pady=8, padx=18).pack(side="right")
         make_button(btns, "Copy", copy, COLOR_ACCENT, pady=8, padx=18).pack(side="right", padx=(0, 8))
+        make_button(btns, "Copy as Links", copy_links, COLOR_TEAL, pady=8, padx=18).pack(side="right", padx=(0, 8))
+        # Separator between the main actions and Clear
+        tk.Frame(btns, bg=COLOR_BORDER, width=2).pack(side="right", fill="y", padx=14, pady=5)
+
+        # Clear sits to the left of the separator
+        make_button(btns, "Clear", clear_all, COLOR_ORANGE, pady=8, padx=18).pack(side="right")
 
     def generate(self):
         output_dir = self.sit_folder_var.get().strip()
