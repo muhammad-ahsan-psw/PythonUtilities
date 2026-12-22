@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import tempfile
 import filecmp
+from tkinter import filedialog, messagebox, ttk, font as tkfont
+from PIL import Image, ImageDraw, ImageTk
 
 CRF_ROOT = r"D:\Documents\CRFs"
 
@@ -189,6 +191,42 @@ class ModernCheck(tk.Frame):
         c.create_polygon(pts, smooth=True, fill=fill, outline=outline, width=2)
         if on:
             c.create_line(s * 0.28, s * 0.52, s * 0.43, s * 0.67, s * 0.73, s * 0.33, fill="white", width=2, capstyle="round", joinstyle="round")
+
+# Icons in Verify Popup Screen
+_ICON_CACHE = {}
+
+def _render_icon(kind, on, size=18, k=8):
+    """Draw at k-times size, then shrink with LANCZOS for smooth (anti-aliased) edges."""
+    img = Image.new("RGBA", (size * k, size * k), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    u = lambda *v: [x * k for x in v]
+    if kind == "warn":
+        color = "#9ca3af" if on else "#f59e0b"          # grey when muted, amber when active
+        pts = [(9 * k, 2.5 * k), (16 * k, 15 * k), (2 * k, 15 * k)]
+        d.line(pts + [pts[0]], fill=color, width=2 * k, joint="curve")
+        d.line(u(9, 7, 9, 10.5), fill=color, width=2 * k)
+        d.ellipse(u(8, 11.8, 10, 13.8), fill=color)
+        if on:                                           # muted: slash with a transparent gap
+            d.line(u(3, 3, 15, 15), fill=(0, 0, 0, 0), width=4 * k)
+            d.line(u(3, 3, 15, 15), fill=color, width=2 * k)
+    else:
+        color = COLOR_ORANGE if on else "#9ca3af"        # orange when held, grey otherwise
+        d.ellipse(u(1.5, 1.5, 16.5, 16.5), outline=color, width=2 * k)
+        d.rectangle(u(6.2, 5.8, 8.2, 12.2), fill=color)
+        d.rectangle(u(9.8, 5.8, 11.8, 12.2), fill=color)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+class StatusIcon(tk.Label):
+    """Anti-aliased icon image: 'warn' (triangle, slashed when muted) or 'hold' (pause circle)."""
+    S = 18
+
+    def __init__(self, parent, kind, on, bg="#fafbfc"):
+        key = (kind, bool(on))
+        if key not in _ICON_CACHE:                       # also keeps a reference so Tk doesn't drop it
+            _ICON_CACHE[key] = ImageTk.PhotoImage(_render_icon(kind, on))
+        super().__init__(parent, image=_ICON_CACHE[key], bg=bg, bd=0,
+                         highlightthickness=0, cursor="hand2")
 
 def make_code_box(parent, **kwargs):
     box = ScrolledText(
@@ -595,6 +633,42 @@ def list_sql(folder):
     return {n: os.path.join(folder, n) for n in os.listdir(folder)
             if n.lower().endswith(".sql") and not n.lower().endswith("_old.sql")
             and os.path.isfile(os.path.join(folder, n))}
+
+#min_common is characters length for grouping similar names SPs together
+def sort_sp_names(rank, min_common=10):
+    """rank: {sp name: 0 New / 1 Modified / 2 Unchanged}.
+    New first; then families that contain a New SP; then other families; standalone SPs last."""
+    names = list(rank)
+    core = {n: re.sub(r"^u?sp_", "", n, flags=re.I).lower() for n in names}
+    parent = {n: n for n in names}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if len(os.path.commonprefix([core[a], core[b]])) >= min_common:
+                parent[find(a)] = find(b)
+
+    members = {}
+    for n in names:
+        members.setdefault(find(n), []).append(n)
+
+    def key(n):
+        if rank[n] == 0:
+            return (0, 0, 0, "", 0, n.lower())
+        group = members[find(n)]
+        return (1,
+                0 if any(rank[m] == 0 for m in group) else 1,
+                1 if len(group) == 1 else 0,
+                min(m.lower() for m in group),
+                rank[n],
+                n.lower())
+
+    return sorted(names, key=key)
 
 def name_problem(expected, sql_text, label):
     """Return a message if the SP name inside sql_text differs from expected."""
@@ -2615,7 +2689,9 @@ class SPFileGenerator:
         tree.heading("status", text="Status", anchor="w")
         tree.heading("mute", text="Mute Warnings & Errors")
         tree.heading("hold", text="Hold (Not Deployed)")
-        tree.column("name", width=360, anchor="w")
+        row_font = tkfont.Font(family=FONT, size=10)
+        name_w = max(360, max((row_font.measure(n) for n, _s in rows), default=0) + 30)
+        tree.column("name", width=name_w, anchor="w")
         tree.column("status", width=110, anchor="w", stretch=False)
         tree.column("mute", width=220, anchor="center", stretch=False)
         tree.column("hold", width=170, anchor="center", stretch=False)
@@ -2629,6 +2705,7 @@ class SPFileGenerator:
         tree.tag_configure("hold", foreground=COLOR_MUTED)
 
         boxes = {}      # (row id, column) -> checkbox laid over that cell
+        icons = {}      # same keys -> icon laid beside the checkbox
 
         def toggle_and_refresh(toggle, name):
             toggle(name)
@@ -2639,37 +2716,46 @@ class SPFileGenerator:
             if not tree.winfo_exists():
                 return
             for (iid, column), box in boxes.items():
+                icon = icons[(iid, column)]
                 cell = tree.bbox(iid, column)       # empty when scrolled out of view
-                if cell:
+                if cell and cell[1] + cell[3] <= tree.winfo_height():   # hide widgets on partly visible rows
                     x, y, w, h = cell
-                    box.place(x=x + w // 2 - 32, y=y + (h - ModernCheck.S) // 2,
-                              width=ModernCheck.S, height=ModernCheck.S)
+                    x0 = x + w // 2 - 22            # checkbox + gap + icon, centred in the cell
+                    y0 = y + (h - ModernCheck.S) // 2
+                    box.place(x=x0, y=y0, width=ModernCheck.S, height=ModernCheck.S)
+                    icon.place(x=x0 + ModernCheck.S + 8, y=y0, width=StatusIcon.S, height=StatusIcon.S)
                 else:
                     box.place_forget()
+                    icon.place_forget()
 
         def refresh_boxes(*_):
             tree.after_idle(place_boxes)
 
         def fill():
             tree.delete(*tree.get_children())
-            for box in boxes.values():
-                box.destroy()
+            for widget in (*boxes.values(), *icons.values()):
+                widget.destroy()
             boxes.clear()
+            icons.clear()
             for name, status in rows:
                 held = self.is_held(name)
                 if status == "On Hold" and not self.show_held.get():
                     continue
                 muted = self.is_muted(name)
                 tags = ("error",) if status == "Error" else ("hold",) if held else ()
-                iid = tree.insert("", "end", tags=tags, values=(
-                    name, status, "⚠̸" if muted else "⚠", "Ⅱ"))
-                for column, on, toggle in (("#3", muted, self.toggle_mute), ("#4", held, self.toggle_hold)):
+                iid = tree.insert("", "end", tags=tags, values=(name, status, "", ""))
+                for column, on, toggle, kind in (("#3", muted, self.toggle_mute, "warn"),
+                                                 ("#4", held, self.toggle_hold, "hold")):
                     box = ModernCheck(tree, "", tk.BooleanVar(value=on),
                                       lambda t=toggle, n=name: toggle_and_refresh(t, n))
                     box.label.pack_forget()
                     box.canvas.bind("<MouseWheel>",
                                     lambda e: tree.yview_scroll(-e.delta // 120, "units"))
                     boxes[(iid, column)] = box
+                    icon = StatusIcon(tree, kind, on)
+                    icon.bind("<Button-1>", lambda _e, t=toggle, n=name: toggle_and_refresh(t, n))
+                    icon.bind("<MouseWheel>", lambda e: tree.yview_scroll(-e.delta // 120, "units"))
+                    icons[(iid, column)] = icon
             refresh_boxes()
 
         tree.configure(yscrollcommand=lambda a, b: (scroll.set(a, b), refresh_boxes()))
@@ -2719,6 +2805,8 @@ class SPFileGenerator:
         tree.bind("<Double-1>", on_double_click)
         tree.bind("<Control-a>", select_all)
         tree.bind("<Control-A>", select_all)  # Caps Lock / some layouts
+        tree.bind("<Control-c>", lambda _e: (copy(), "break")[1])
+        tree.bind("<Control-C>", lambda _e: (copy(), "break")[1])
 
         # Focus the tree so keyboard shortcuts work immediately
         tree.focus_set()
@@ -2730,8 +2818,10 @@ class SPFileGenerator:
         if any(status == "On Hold" for _name, status in rows):
             make_chip(btns, "Show On Hold", self.show_held, command=fill).pack(side="left")
 
-        # Center on the screen
-        w, h = 930, 460 + (170 if notes else 0)
+        # Center on the screen (wide enough for the longest SP name, capped to the screen)
+        w = max(930, name_w + 110 + 220 + 170 + 20 + 28 + 10)
+        w = min(w, win.winfo_screenwidth() - 80)
+        h = 460 + (170 if notes else 0)
         x = (win.winfo_screenwidth() - w) // 2
         y = (win.winfo_screenheight() - h) // 2
         win.geometry("{}x{}+{}+{}".format(w, h, x, y))
@@ -2871,7 +2961,7 @@ class SPFileGenerator:
         summary = (
             "Scripts Folder: " + scripts_tag + "\n"
             + "No errors in " + str(checked) + " SQL file(s) (muted checks excluded).\n"
-            + "New: " + str(len(new_sps)) + "    Modified: " + str(len(modified_sps))
+            + "Total: " + str(len(scripts_names)) + "    New: " + str(len(new_sps)) + "    Modified: " + str(len(modified_sps))
             + "    Unchanged: " + str(len(unchanged_sps)) + "    Orphan backups: " + str(len(orphan_sps))
             + old_note
         )
@@ -2883,8 +2973,8 @@ class SPFileGenerator:
     def open_url_generator(self):
         win = tk.Toplevel(self.root)
         win.title("Generate SP URLs")
-        win.geometry("900x700")
-        win.minsize(700, 560)
+        win.geometry("900x800")
+        win.minsize(700, 660)
         win.configure(bg=COLOR_BG)
         win.transient(self.root)
         win.bind("<Escape>", lambda _e: win.destroy())
@@ -2941,14 +3031,72 @@ class SPFileGenerator:
         crf_name_entry = make_entry(scripts_row, textvariable=crf_name_var)
         crf_name_entry.grid(row=0, column=2, sticky="ew", ipady=4)
 
-        make_field_label(body, "SP list (one per line, or comma separated)").pack(fill="x", pady=(14, 4))
-        sp_box = make_code_box(body, height=10, wrap=tk.NONE)
+                # ---- Fetch SP names from a Scripts folder of the open CRF ----
+        fetch_row = tk.Frame(body, bg=COLOR_CARD)
+        fetch_row.pack(fill="x", pady=(12, 0))
+        make_field_label(fetch_row, "Load SPs from").pack(side="left", padx=(0, 12))
+        fetch_var = tk.StringVar(value=self.script_folder_var.get())
+        for i, name in enumerate(SCRIPT_FOLDERS):
+            make_chip(fetch_row, name, fetch_var, name).pack(side="left", padx=(0 if i == 0 else 6, 0))
+
+        def fetch_sps():
+            sit = self.sit_folder_var.get().strip()
+            if not sit:
+                messagebox.showwarning("Folder Required", "Select or find the CRF Scripts folder first.", parent=win)
+                return
+            crf_dir = os.path.dirname(sit) if os.path.basename(sit) in SCRIPT_FOLDERS else sit
+            folder = os.path.join(crf_dir, fetch_var.get())
+            if not os.path.isdir(folder):
+                messagebox.showwarning("Folder Not Found", fetch_var.get() + " does not exist under:\n\n" + crf_dir, parent=win)
+                return
+            found = {}
+            for n, path in list_sql(folder).items():
+                if not self.is_held(n[:-4]):
+                    found[re.sub(r"_modified$", "", n[:-4], flags=re.I)] = path
+            if not found:
+                counts_lbl.config(text="")
+                messagebox.showinfo("Fetch SP Names", "No SQL files found in " + fetch_var.get() + ".", parent=win)
+                return
+
+            new = unchanged = modified = 0
+            rank = {}                                   # 0 = New, 1 = Modified, 2 = Unchanged
+            for base, path in found.items():
+                backup = os.path.join(folder, "Backup", base + ".sql")
+                if not os.path.isfile(backup):
+                    new += 1
+                    rank[base] = 0
+                    continue
+                try:
+                    same = normalize_sql(read_sql(path)) == normalize_sql(read_sql(backup))
+                except Exception:
+                    same = False
+                if same:
+                    unchanged += 1
+                    rank[base] = 2
+                else:
+                    modified += 1
+                    rank[base] = 1
+
+            # names = sorted(found, key=lambda n: (rank[n], n.lower()))
+            names = sort_sp_names(rank)
+            self._set_text(sp_box, "\n".join(names))
+            counts_lbl.config(text="Total: %d    New: %d    Modified: %d    Unchanged: %d"
+                              % (len(names), new, modified, unchanged))
+
+        make_button(fetch_row, "Fetch SP Names", fetch_sps, COLOR_TEAL, pady=4, padx=10, font_size=9).pack(side="left", padx=(14, 0))
+        
+        sp_head = tk.Frame(body, bg=COLOR_CARD)
+        sp_head.pack(fill="x", pady=(14, 4))
+        make_field_label(sp_head, "SP list (one per line, or comma separated)").pack(side="left")
+        counts_lbl = tk.Label(sp_head, font=(FONT, 9, "bold"), bg=COLOR_CARD, fg=COLOR_MUTED)
+        counts_lbl.pack(side="left", padx=(14, 0))
+        sp_box = make_code_box(body, height=7, wrap=tk.NONE)
         sp_box.pack(fill="both", expand=True)
 
         bind_select_all(sp_box)
 
         make_field_label(body, "Generated URLs").pack(fill="x", pady=(14, 4))
-        out_box = make_code_box(body, height=10, wrap=tk.NONE)
+        out_box = make_code_box(body, height=7, wrap=tk.NONE)
         out_box.pack(fill="both", expand=True)
 
         def run():
@@ -2999,9 +3147,16 @@ class SPFileGenerator:
         def copy():
             win.clipboard_clear()
             win.clipboard_append(out_box.get("1.0", "end-1c"))
+        
+        def clear_all():
+            sp_box.delete("1.0", tk.END)
+            out_box.delete("1.0", tk.END)
+            counts_lbl.config(text="")
+            sp_box.focus_set()
 
         btns = tk.Frame(body, bg=COLOR_CARD)
         btns.pack(fill="x", pady=(14, 0))
+        make_button(btns, "Clear", clear_all, COLOR_ORANGE, pady=8, padx=18).pack(side="left")
         make_button(btns, "Generate URLs", run, COLOR_GREEN, bold=True, pady=8, padx=18).pack(side="right")
         make_button(btns, "Copy", copy, COLOR_ACCENT, pady=8, padx=18).pack(side="right", padx=(0, 8))
 
