@@ -259,6 +259,165 @@ def bind_select_all(widget):
     widget.bind("<Control-a>", _select_all)
     widget.bind("<Control-A>", _select_all)
 
+def bind_clean_copy(widget):
+    """Copy without alignment filler rows and trailing blank lines."""
+    def _copy(event):
+        w = event.widget
+        if not w.tag_ranges("sel"):
+            return "break"
+        first, last = w.index("sel.first"), w.index("sel.last")
+        top, bottom = int(first.split(".")[0]), int(last.split(".")[0])
+        lines = [w.get(first if n == top else "%d.0" % n, last if n == bottom else "%d.end" % n)
+                 for n in range(top, bottom + 1) if "pad" not in w.tag_names("%d.0" % n)]
+        w.clipboard_clear()
+        w.clipboard_append("\n".join(lines).rstrip())
+        return "break"
+    widget.bind("<<Copy>>", _copy)
+
+# def make_count_bar(parent, bg=COLOR_CARD):
+#     """One bordered strip of counts. Call bar.show([(title, number), ...]); show([]) empties it."""
+#     colors = {"New": COLOR_GREEN, "Modified": COLOR_ORANGE, "Orphan backups": COLOR_PURPLE, "On Hold": "#9a3412"}
+#     fill = "#ffffff"
+#     bar = tk.Frame(parent, bg=bg)
+#     box = tk.Frame(bar, bg=fill, highlightthickness=1, highlightbackground=COLOR_BORDER)
+
+#     def show(counts):
+#         for w in box.winfo_children():
+#             w.destroy()
+#         box.pack_forget()
+#         bar.config(width=1, height=1)       # lets an emptied frame shrink
+#         for i, (title, number) in enumerate(counts):
+#             if i:
+#                 tk.Frame(box, bg="#e2e8f0", width=1).pack(side="left", fill="y", pady=6)
+#             item = tk.Frame(box, bg=fill)
+#             item.pack(side="left", padx=14, pady=4)
+#             tk.Label(item, text=title, font=(FONT, 10), bg=fill, fg=COLOR_MUTED,
+#                      bd=0, padx=0).pack(side="left")
+#             tk.Label(item, text=number, font=("Segoe UI Semibold", 10), bg=fill,
+#                      fg=colors.get(title, COLOR_TEXT) if number else COLOR_MUTED,
+#                      bd=0, padx=0).pack(side="left", padx=(8, 0))
+#         if counts:
+#             box.pack()
+
+#     bar.show = show
+#     return bar
+
+def make_count_bar(parent, bg=COLOR_CARD):
+    """Evenly spread counts, number over title. Call bar.show([(title, number), ...])."""
+    colors = {"New": COLOR_GREEN, "Modified": COLOR_ACCENT,
+              "Orphan backups": COLOR_PURPLE, "On Hold": "#9a3412"}
+    bar = tk.Frame(parent, bg=bg)
+
+    def show(counts):
+        for w in bar.winfo_children():
+            w.destroy()
+        for i in range(8):                  # reset columns left from an earlier show
+            bar.columnconfigure(i, weight=0, uniform="")
+        for i, (title, number) in enumerate(counts):
+            bar.columnconfigure(i, weight=1, uniform="count")
+            item = tk.Frame(bar, bg=bg)
+            item.grid(row=0, column=i, sticky="w", padx=8)
+            tk.Label(item, text=number, font=("Segoe UI Semibold", 13), bg=bg, bd=0, padx=0, pady=0,
+                     fg=colors.get(title, COLOR_TEXT) if number else COLOR_TEXT).pack(anchor="w")
+            tk.Label(item, text=title, font=(FONT, 9), bg=bg, fg=COLOR_MUTED,
+                     bd=0, padx=0, pady=0).pack(anchor="w")
+
+    bar.show = show
+    return bar
+
+def make_count_boxes(parent, bg=COLOR_BG):
+    """Separate compact bordered box per count. Call boxes.show([(title, number), ...])."""
+    colors = {"Total": COLOR_ACCENT, "New": COLOR_GREEN, "Modified": COLOR_ORANGE,
+              "Orphan backups": COLOR_PURPLE, "On Hold": "#9a3412"}
+    row = tk.Frame(parent, bg=bg)
+
+    def show(counts):
+        for w in row.winfo_children():
+            w.destroy()
+        for title, number in counts:
+            box = tk.Frame(row, bg=COLOR_CARD, highlightthickness=1, highlightbackground=COLOR_BORDER)
+            box.pack(side="left", padx=(0, 5))
+            tk.Label(box, text=title, font=(FONT, 8), bg=COLOR_CARD,
+                     fg=COLOR_MUTED).pack(side="left", padx=(7, 5), pady=2)
+            tk.Label(box, text=number, font=("Segoe UI Semibold", 9), bg=COLOR_CARD,
+                     fg=colors.get(title, COLOR_TEXT) if number else COLOR_MUTED).pack(side="left", padx=(0, 7), pady=2)
+
+    row.show = show
+    return row
+
+def make_ratio_strip(parent, before=None):
+    """Total + legend over a proportion bar. Call strip.show([("Total", n), (title, number), ...]); show([]) hides it."""
+    colors = {"New": COLOR_GREEN, "Modified": COLOR_ACCENT, "Unchanged": "#94a3b8"}
+    # strip = tk.Frame(parent, bg=COLOR_CARD) #added border lines using below
+    strip = tk.Frame(parent, bg=COLOR_CARD, highlightthickness=1, highlightbackground=COLOR_BORDER, padx=10, pady=8)
+
+    def show(counts):
+        for w in strip.winfo_children():
+            w.destroy()
+        if not counts:
+            strip.pack_forget()
+            return
+        total, parts = counts[0][1], counts[1:]
+
+        head = tk.Frame(strip, bg=COLOR_CARD)
+        head.pack(fill="x")
+        tk.Label(head, text="Total %d SP%s" % (total, "" if total == 1 else "s"), font=("Segoe UI Semibold", 12),
+                 bg=COLOR_CARD, fg=COLOR_TEXT, padx=0).pack(side="left")
+        for title, number in reversed(parts):       # packed from the right
+            tk.Label(head, text=number, font=("Segoe UI Semibold", 9), bg=COLOR_CARD,
+                     fg=COLOR_TEXT, padx=0).pack(side="right")
+            tk.Label(head, text=title, font=(FONT, 9), bg=COLOR_CARD,
+                     fg=COLOR_MUTED).pack(side="right", padx=(0, 3))
+            tk.Label(head, text="●", font=(FONT, 9), bg=COLOR_CARD,
+                     fg=colors.get(title, COLOR_MUTED), padx=0).pack(side="right", padx=(16, 0))
+
+        track = tk.Frame(strip, bg="#f1f5f9", height=6)
+        track.pack(fill="x", pady=(4, 0))
+        x = 0.0
+        for title, number in parts:
+            if number:
+                share = number / total
+                tk.Frame(track, bg=colors.get(title, COLOR_MUTED)).place(relx=x, relwidth=share, relheight=1)
+                x += share
+
+        strip.pack(fill="x", pady=(12, 0), before=before)
+
+    strip.show = show
+    return strip    
+
+def make_summary_card(parent, title=None, footer="", badge=None, before=None, inline=False):
+    """Card with counts, optional title, badge (text, fg, bg) and footer. Call card.show(counts).
+    before: the card packs itself above that widget, and hides when counts is empty."""
+    card = tk.Frame(parent, bg=COLOR_CARD, highlightthickness=1, highlightbackground=COLOR_BORDER)
+
+    if title:
+        head = tk.Frame(card, bg=COLOR_CARD)
+        head.pack(side="left" if inline else "top", fill="x", padx=12, pady=(0 if inline else 8, 0))
+        tk.Label(head, text=title, font=("Segoe UI Semibold", 10), bg=COLOR_CARD,
+                 fg=COLOR_TEXT, padx=0).pack(side="left")
+        if badge:
+            text, fg, bg = badge
+            tk.Label(head, text=text, font=("Segoe UI Semibold", 9), fg=fg, bg=bg,
+                     padx=8, pady=1).pack(side="right")
+
+    bar = make_count_bar(card)
+    bar.pack(side="left" if inline else "top", fill="x", expand=inline, padx=4, pady=4 if inline else 6)
+
+    if footer:
+        tk.Label(card, text=footer, font=(FONT, 9), bg=COLOR_CARD, fg=COLOR_MUTED, padx=0,
+                 justify="left", anchor="w", wraplength=860).pack(fill="x", padx=12, pady=(0, 8))
+
+    def show(counts):
+        bar.show(counts)
+        if before:
+            if counts:
+                card.pack(fill="x", pady=(12, 0), before=before)
+            else:
+                card.pack_forget()
+
+    card.show = show
+    return card
+
 def bind_horizontal_wheel(widgets, scroll_fn):
     """Shift+wheel / touchpad two-finger sideways scroll -> scroll_fn(units)."""
     acc = [0.0]
@@ -1187,16 +1346,29 @@ class CompareWindow(tk.Toplevel):
         new_n = sum(1 for _n, o, _w in self.items if not o.strip())
         same_n = sum(1 for _n, o, w in self.items if o.strip() and normalize_sql(o) == normalize_sql(w))
         mod_n = len(self.items) - new_n - same_n
-        tk.Label(
-            inner, font=(FONT, 9, "bold"), bg=COLOR_CARD, fg=COLOR_MUTED,
-            text="Total: %d    New: %d    Modified: %d    Unchanged: %d" % (len(self.items), new_n, mod_n, same_n),
-        ).pack(side="left", padx=(24, 0))
+
+        # tk.Label(
+        #     inner, font=(FONT, 9, "bold"), bg=COLOR_CARD, fg=COLOR_MUTED,
+        #     text="Total: %d    New: %d    Modified: %d    Unchanged: %d" % (len(self.items), new_n, mod_n, same_n),
+        # ).pack(side="left", padx=(24, 0))
+        # New Modern Total Counts
+        # count_bar = make_count_bar(inner)
+        # count_bar.show([("Total", len(self.items)), ("New", new_n), ("Modified", mod_n), ("Unchanged", same_n)])
+        # count_bar.pack(side="left", padx=(24, 0))
+
+        # card = make_summary_card(self)
+        # card.show([("Total", len(self.items)), ("New", new_n), ("Modified", mod_n), ("Unchanged", same_n)])
+        # card.pack(fill="x", padx=10, pady=(8, 0))
 
         self.fs_btn = make_button(inner, "Full Screen (F11)", self.toggle_fullscreen,
                                   COLOR_TEAL, pady=4, padx=10, font_size=9)
         self.fs_btn.pack(side="right")
         make_button(inner, "Open in Beyond Compare", self.open_in_bc, COLOR_ACCENT,
             pady=4, padx=10, font_size=9).pack(side="right", padx=(0, 6))
+        
+        boxes = make_count_boxes(inner, COLOR_CARD)
+        boxes.show([("Total", len(self.items)), ("New", new_n), ("Modified", mod_n), ("Unchanged", same_n)])
+        boxes.pack(side="left", padx=(20, 0))
 
         # Row 2: view controls (variables shared with the main Diff tab)
         bar = tk.Frame(self, bg=COLOR_CARD)
@@ -1298,6 +1470,7 @@ class CompareWindow(tk.Toplevel):
         w.tag_raise("sel")
 
         w.configure(state="disabled")
+        bind_clean_copy(w)              # clean copy
         return w
 
     # ---------- scrolling ----------
@@ -2037,6 +2210,26 @@ class SPFileGenerator:
         make_button(btns, "Cancel", win.destroy, "#64748b").pack(side="right", padx=(0, 8))
         win.grab_set()
 
+    def ordered_sp_names(self, rank):
+        """Dynamic order, with the CRF's custom (⇅) SPs pinned first / last."""
+        crf_key = self._mute_crf_key()
+        if self.sps_order_off.get(crf_key):
+            top, bottom = [], []                      # custom order switched off: fully dynamic
+        else:
+            top, bottom = split_sp_order(self.sp_order.get(crf_key))
+        top_idx = {n.lower(): i for i, n in enumerate(top)}
+        bottom_idx = {n.lower(): i for i, n in enumerate(bottom)}
+
+        def key(name):
+            low = name.lower()
+            if low in top_idx:
+                return (0, top_idx[low])
+            if low in bottom_idx:
+                return (2, bottom_idx[low])
+            return (1, 0)
+
+        return sorted(sort_sp_names(rank), key=key)   # stable: the rest keep the dynamic order
+
     def open_compare_files(self):
         output_dir = self.sit_folder_var.get().strip()
         if not output_dir or not os.path.isdir(output_dir):
@@ -2071,15 +2264,15 @@ class SPFileGenerator:
         # # Modified SPs first, new SPs below; alphabetical within each group
         # items.sort(key=lambda item: (item[0].endswith("  [New]"), item[0].lower()))
         
-        # Pinned SPs (⇅ dialog) first/last; the middle is sorted dynamically:
-        # New SPs, then families containing a New SP, then other families, standalone SPs last
-        crf_key = self._mute_crf_key()
-        if self.sps_order_off.get(crf_key):
-            top, bottom = [], []                      # custom order switched off: fully dynamic
-        else:
-            top, bottom = split_sp_order(self.sp_order.get(crf_key))
-        top_idx = {n.lower(): i for i, n in enumerate(top)}
-        bottom_idx = {n.lower(): i for i, n in enumerate(bottom)}
+        # # Pinned SPs (⇅ dialog) first/last; the middle is sorted dynamically:
+        # # New SPs, then families containing a New SP, then other families, standalone SPs last
+        # crf_key = self._mute_crf_key()
+        # if self.sps_order_off.get(crf_key):
+        #     top, bottom = [], []                      # custom order switched off: fully dynamic
+        # else:
+        #     top, bottom = split_sp_order(self.sp_order.get(crf_key))
+        # top_idx = {n.lower(): i for i, n in enumerate(top)}
+        # bottom_idx = {n.lower(): i for i, n in enumerate(bottom)}
 
         rank = {}                                   # 0 = New, 1 = Modified, 2 = Unchanged
         for label, old, new in items:
@@ -2090,17 +2283,9 @@ class SPFileGenerator:
                 rank[base] = 2
             else:
                 rank[base] = 1
-        smart_idx = {n.lower(): i for i, n in enumerate(sort_sp_names(rank))}
-
-        def sort_key(item):
-            base = item[0].replace("  [New]", "").lower()
-            if base in top_idx:
-                return (0, top_idx[base])
-            if base in bottom_idx:
-                return (2, bottom_idx[base])
-            return (1, smart_idx[base])
-
-        items.sort(key=sort_key)
+                
+        order = {n.lower(): i for i, n in enumerate(self.ordered_sp_names(rank))}
+        items.sort(key=lambda item: order[item[0].replace("  [New]", "").lower()])
 
         if not items:
             messagebox.showinfo(
@@ -2319,6 +2504,8 @@ class SPFileGenerator:
 
         bind_select_all(self.modified_text)
         bind_select_all(self.backup_text)
+        bind_clean_copy(self.modified_text)      # clean copy 
+        bind_clean_copy(self.backup_text)        # clean copy
 
         self.backup_text.bind("<<Paste>>", lambda _e: self.root.after_idle(self.on_backup_paste))
 
@@ -2419,6 +2606,7 @@ class SPFileGenerator:
         # Read-only feel for diff panes
         for w in (self.diff_left, self.diff_right):
             w.configure(state="disabled")
+            bind_clean_copy(w)                   # clean copy
 
         self._configure_diff_tags()
         self._bind_diff_scroll_sync()
@@ -2819,7 +3007,7 @@ class SPFileGenerator:
         self.clear_inputs(notify=False)
         messagebox.showinfo("Deleted", "Deleted:\n\n" + "\n".join(targets))
 
-    def show_list_dialog(self, title, summary, rows, notes=None, notes_title="Warnings"):
+    def show_list_dialog(self, title, summary, rows, notes=None, notes_title="Warnings", counts=None, badge=None):
         """rows: list of (sp_name, status) tuples."""
         win = tk.Toplevel(self.root)
         win.title(title)
@@ -2828,10 +3016,13 @@ class SPFileGenerator:
         win.transient(self.root)
         win.bind("<Escape>", lambda _e: win.destroy())
 
-        tk.Label(
-            win, text=summary, font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT,
-            justify="left", wraplength=520, anchor="w",
-        ).pack(fill="x", padx=14, pady=(14, 6))
+        # tk.Label(
+        #     win, text=summary, font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT,
+        #     justify="left", wraplength=520, anchor="w",
+        # ).pack(fill="x", padx=14, pady=(14, 6))
+        card = make_summary_card(win, "SQL Files Summary", summary, badge)
+        card.show(counts or [])
+        card.pack(fill="x", padx=14, pady=(14, 8))
 
         if notes:
             nbox = make_code_box(win, height=6, wrap=tk.WORD)
@@ -3000,7 +3191,7 @@ class SPFileGenerator:
         # Center on the screen (wide enough for the longest SP name, capped to the screen)
         w = max(930, name_w + 110 + 220 + 170 + 20 + 28 + 10)
         w = min(w, win.winfo_screenwidth() - 80)
-        h = 460 + (170 if notes else 0)
+        h = 520 + (170 if notes else 0)
         x = (win.winfo_screenwidth() - w) // 2
         y = (win.winfo_screenheight() - h) // 2
         win.geometry("{}x{}+{}+{}".format(w, h, x, y))
@@ -3109,8 +3300,10 @@ class SPFileGenerator:
         #     )
         #     return
 
-        if held_sps:
-            old_note = "\nOn Hold: " + str(len(held_sps)) + old_note
+        # if held_sps:
+        #     old_note = "\nOn Hold: " + str(len(held_sps)) + old_note
+
+        
 
         # Dynamic order: New first, then related families, standalone SPs last
         rank = {n: 0 for n in new_sps}
@@ -3121,38 +3314,42 @@ class SPFileGenerator:
         status_of.update({n: "Unchanged" for n in unchanged_sps})
 
         rows = (
-            [(n, status_of[n]) for n in sort_sp_names(rank)]
+            [(n, status_of[n]) for n in self.ordered_sp_names(rank)]
             + [(n, "Orphan Backup") for n in orphan_sps]
             + [(n, "On Hold") for n in held_sps]
         )
 
+        counts = [("Total", len(scripts_names)), ("New", len(new_sps)), ("Modified", len(modified_sps)),
+            ("Unchanged", len(unchanged_sps)), ("Orphan backups", len(orphan_sps))]
+        if held_sps:
+            counts.append(("On Hold", len(held_sps)))
+
         if problems:
             bad = [
-                n for n in sorted(scripts_names | backup_names | set(held_sps), key=str.lower)
+                n for n, _status in rows
                 if any(p.startswith((scripts_tag + "\\" + n + ".sql:", "Backup\\" + n + ".sql:"))
                        for p in problems)
             ]
             self.show_list_dialog(
                 "Verification Failed - " + scripts_tag,
-                "Scripts Folder: " + scripts_tag + "\n"
-                + str(len(problems)) + " problem(s) found. Double-click an SP to open and fix it."
-                + old_note,
+                "Scripts Folder: " + scripts_tag + " · Double-click an SP to open and fix it." + old_note,
                 [(n, "Error") for n in bad] + [r for r in rows if r[0] not in bad],
                 notes=problems + (["", "Warnings:"] + warnings if warnings else []),
                 notes_title="Problems",
+                counts=counts,
+                badge=("✖ %d Problem(s)" % len(problems), "#b91c1c", "#fee2e2"),
             )
             return
 
         summary = (
-            "Scripts Folder: " + scripts_tag + "\n"
-            + "No errors in " + str(checked) + " SQL file(s) (muted checks excluded).\n"
-            + "Total: " + str(len(scripts_names)) + "    New: " + str(len(new_sps)) + "    Modified: " + str(len(modified_sps))
-            + "    Unchanged: " + str(len(unchanged_sps)) + "    Orphan backups: " + str(len(orphan_sps))
-            + old_note
+            "Scripts Folder: " + scripts_tag + " · Validated " + str(checked)
+            + " SQL file(s) · Muted checks excluded." + old_note
         )
+        badge = (("⚠ Warnings", "#b45309", "#fef3c7") if warnings
+                 else ("✔ No Errors", "#15803d", "#dcfce7"))
         self.show_list_dialog(
             "Verified - " + scripts_tag + (" (with warnings)" if warnings else ""),
-            summary, rows, notes=warnings,
+            summary, rows, notes=warnings, counts=counts, badge=badge,
         )
 
     def open_url_generator(self):
@@ -3239,7 +3436,7 @@ class SPFileGenerator:
                 if not self.is_held(n[:-4]):
                     found[re.sub(r"_modified$", "", n[:-4], flags=re.I)] = path
             if not found:
-                counts_lbl.config(text="")
+                counts_lbl.show([])
                 messagebox.showinfo("Fetch SP Names", "No SQL files found in " + fetch_var.get() + ".", parent=win)
                 return
 
@@ -3263,25 +3460,28 @@ class SPFileGenerator:
                     rank[base] = 1
 
             # names = sorted(found, key=lambda n: (rank[n], n.lower()))
-            names = sort_sp_names(rank)
+            # names = sort_sp_names(rank)
+            names = self.ordered_sp_names(rank)
             self._set_text(sp_box, "\n".join(names))
-            counts_lbl.config(text="Total: %d    New: %d    Modified: %d    Unchanged: %d"
-                              % (len(names), new, modified, unchanged))
+            counts_lbl.show([("Total", len(names)), ("New", new), ("Modified", modified), ("Unchanged", unchanged)])
 
         make_button(fetch_row, "Fetch SP Names", fetch_sps, COLOR_TEAL, pady=4, padx=10, font_size=9).pack(side="left", padx=(14, 0))
         
         sp_head = tk.Frame(body, bg=COLOR_CARD)
         sp_head.pack(fill="x", pady=(14, 4))
         make_field_label(sp_head, "SP list (one per line, or comma separated)").pack(side="left")
-        counts_lbl = tk.Label(sp_head, font=(FONT, 9, "bold"), bg=COLOR_CARD, fg=COLOR_MUTED)
-        counts_lbl.pack(side="left", padx=(14, 0))
-        sp_box = make_code_box(body, height=7, wrap=tk.NONE)
+        # counts_lbl = make_count_bar(sp_head)      # replaces the tk.Label
+        # counts_lbl.pack(side="left", padx=(14, 0))
+        # counts_lbl = make_summary_card(body, "SQL Files Summary", before=sp_head, inline=True)
+        counts_lbl = make_ratio_strip(body, before=sp_head)
+
+        sp_box = make_code_box(body, height=5, wrap=tk.NONE)
         sp_box.pack(fill="both", expand=True)
 
         bind_select_all(sp_box)
 
         make_field_label(body, "Generated URLs").pack(fill="x", pady=(14, 4))
-        out_box = make_code_box(body, height=7, wrap=tk.NONE)
+        out_box = make_code_box(body, height=5, wrap=tk.NONE)
         out_box.pack(fill="both", expand=True)
 
         def run():
@@ -3346,7 +3546,7 @@ class SPFileGenerator:
         def clear_all():
             sp_box.delete("1.0", tk.END)
             out_box.delete("1.0", tk.END)
-            counts_lbl.config(text="")
+            counts_lbl.show([])
             sp_box.focus_set()
 
         btns = tk.Frame(body, bg=COLOR_CARD)
