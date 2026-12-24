@@ -5,7 +5,6 @@ import sys
 import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
 import time
 import base64
 import win32crypt
@@ -362,484 +361,11 @@ def save_config(cfg):
 # --------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------
-class App:
-    def __init__(self, root):
-        self.root = root
-        self.cfg = load_config()
-        self.san = Sanitizer()
-        self._last_clip = None
-
-        root.title(APP_TITLE)
-        self._center(root, 1100, 700)
-
-        self.custom_var = tk.StringVar(value=self.cfg["custom_terms"])
-        self.hosts_var = tk.BooleanVar(value=self.cfg["mask_hosts"])
-        self.ips_var = tk.BooleanVar(value=self.cfg["mask_ips"])
-        self.emails_var = tk.BooleanVar(value=self.cfg["mask_emails"])
-        self.paths_var = tk.BooleanVar(value=self.cfg["mask_paths"])
-        self.reversible_var = tk.BooleanVar(value=self.cfg["reversible"])
-        self.highlight_var = tk.BooleanVar(value=self.cfg["highlight_diff"])
-        self.highlight_var.trace_add("write", lambda *a: self._highlight(self.out_box))
-        self.watch_var = tk.BooleanVar(value=False)
-        self.status_var = tk.StringVar(value="Paste text on the left and click Sanitize.")
-
-        self._build_ui()
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.root.after(CLIP_POLL_MS, self._poll_clipboard)
-
-    @staticmethod
-    def _center(root, width, height):
-        root.update_idletasks()
-        x = (root.winfo_screenwidth() // 2) - (width // 2)
-        y = (root.winfo_screenheight() // 2) - (height // 2)
-        root.geometry(f"{width}x{height}+{x}+{y}")
-
-    # ---- layout ----------------------------------------------------------
-    def _build_ui(self):
-        label_font = ("Calibri", 11)
-        top = tk.Frame(self.root)
-        top.pack(fill="x", padx=10, pady=(10, 4))
-        top.columnconfigure(1, weight=1)
-
-        tk.Label(top, text="Always mask:", font=label_font).grid(row=0, column=0, sticky="w")
-        tk.Entry(top, textvariable=self.custom_var, font=label_font).grid(row=0, column=1, sticky="ew", padx=5)
-        tk.Label(top, text="company / server / project names; separate with ;", font=("Calibri", 9), fg="gray40").grid(
-            row=0, column=2, sticky="w"
-        )
-
-        opts = tk.Frame(top)
-        opts.grid(row=1, column=0, columnspan=3, sticky="w", pady=4)
-        for text, var in (
-            ("Hosts / domains", self.hosts_var),
-            ("IPs", self.ips_var),
-            ("Emails", self.emails_var),
-            ("URL paths", self.paths_var),
-            ("Highlight changes", self.highlight_var),
-            ("Reversible (placeholders). Untick for plain xxx", self.reversible_var),
-        ):
-            tk.Checkbutton(opts, text=text, variable=var, font=("Calibri", 10)).pack(side="left", padx=(0, 12))
-        tk.Checkbutton(
-            opts,
-            text="Watch clipboard (auto-sanitize anything I copy)",
-            variable=self.watch_var,
-            command=self.on_watch_toggle,
-            font=("Calibri", 10, "bold"),
-            fg="#A71D2A",
-        ).pack(side="left", padx=(12, 0))
-
-        nb = ttk.Notebook(self.root)
-        nb.pack(fill="both", expand=True, padx=10, pady=4)
-
-        # Tab 1: sanitize
-        t1 = tk.Frame(nb)
-        nb.add(t1, text="  Sanitize (before sending)  ")
-        self.in_box, self.out_box = self._pane_pair(t1, "Original (paste here)", "Sanitized (safe to send)")
-        self.out_box.tag_configure("diff", background="#FFF3A3", foreground="#8A1C1C")
-        b1 = tk.Frame(t1)
-        b1.grid(row=1, column=0, columnspan=2, pady=6)
-        self._btn(b1, "Sanitize  >", self.sanitize_clicked, "#28a745", "#218838", bold=True)
-        self._btn(b1, "Paste && Sanitize && Copy", self.paste_sanitize_copy, "#28a745", "#218838")
-        self._btn(b1, "Copy Sanitized", lambda: self._copy(self.out_box), "#87CEEB", "#6BB9DC", dark=True)
-        self._btn(b1, "Clear", lambda: self._clear(self.in_box, self.out_box), "#FFD8A8", "#F5C48A", dark=True)
-        self._btn(b1, "Save Mapping", self.save_mapping, "#1E7B34", "#17632A")
-        self._btn(b1, "Load Mapping", self.load_mapping, "#1E7B34", "#17632A")
-        self._btn(b1, "Reset Mapping", self.reset_mapping, "#A71D2A", "#8B1722")
-
-        # Tab 2: restore
-        t2 = tk.Frame(nb)
-        nb.add(t2, text="  Restore (AI reply)  ")
-        self.ai_box, self.restored_box = self._pane_pair(t2, "AI response (paste here)", "Restored with real values")
-        b2 = tk.Frame(t2)
-        b2.grid(row=1, column=0, columnspan=2, pady=6)
-        self._btn(b2, "Restore Originals  >", self.restore_clicked, "#28a745", "#218838", bold=True)
-        self._btn(b2, "Paste && Restore", self.paste_restore, "#28a745", "#218838")
-        self._btn(b2, "Copy Restored", lambda: self._copy(self.restored_box), "#87CEEB", "#6BB9DC", dark=True)
-        self._btn(b2, "Clear", lambda: self._clear(self.ai_box, self.restored_box), "#FFD8A8", "#F5C48A", dark=True)
-
-        tk.Label(self.root, textvariable=self.status_var, anchor="w", font=("Calibri", 10), fg="gray25").pack(
-            fill="x", padx=12, pady=(0, 8)
-        )
-
-    def _pane_pair(self, parent, left_title, right_title):
-        parent.columnconfigure(0, weight=1)
-        parent.columnconfigure(1, weight=1)
-        parent.rowconfigure(0, weight=1)
-        boxes = []
-        for col, title in enumerate((left_title, right_title)):
-            f = tk.Frame(parent)
-            f.grid(row=0, column=col, sticky="nsew", padx=4, pady=4)
-            tk.Label(f, text=title, font=("Calibri", 11, "bold")).pack(anchor="w")
-            box = ScrolledText(f, font=("Consolas", 9), wrap="none")
-            box.pack(fill="both", expand=True)
-            boxes.append(box)
-        return boxes
-
-    @staticmethod
-    def _btn(parent, text, cmd, bg, active, bold=False, dark=False):
-        tk.Button(
-            parent,
-            text=text.replace("&&", "&"),
-            command=cmd,
-            bg=bg,
-            fg="black" if dark else "white",
-            activebackground=active,
-            activeforeground="black" if dark else "white",
-            font=("Calibri", 10, "bold" if bold else "normal"),
-            padx=10,
-            pady=3,
-        ).pack(side="left", padx=4)
-
-    # ---- helpers ---------------------------------------------------------
-    @staticmethod
-    def _get(box):
-        return box.get("1.0", "end-1c")
-
-    @staticmethod
-    def _set(box, text):
-        box.delete("1.0", "end")
-        box.insert("1.0", text)
-
-    def _clear(self, *boxes):
-        for b in boxes:
-            b.delete("1.0", "end")
-
-    def _highlight(self, box):
-        box.tag_remove("diff", "1.0", "end")
-        if not self.highlight_var.get():
-            return
-        for m in HILITE_RE.finditer(self._get(box)):
-            box.tag_add("diff", f"1.0+{m.start()}c", f"1.0+{m.end()}c")        
-
-    def _copy(self, box):
-        self.root.clipboard_clear()
-        self.root.clipboard_append(self._get(box))
-        self.root.update()
-        self._last_clip = self._get(box)
-        self.status_var.set("Copied to clipboard.")
-
-    def _options(self):
-        custom = [t.strip() for t in re.split(r"[;,\n]+", self.custom_var.get()) if t.strip()]
-        return {
-            "custom": custom,
-            "hosts": self.hosts_var.get(),
-            "ips": self.ips_var.get(),
-            "emails": self.emails_var.get(),
-            "paths": self.paths_var.get(),
-        }
-
-    def _run_sanitize(self, text):
-        out = self.san.sanitize(text, self._options(), not self.reversible_var.get())
-        self.save_settings()
-        return out
-
-    def save_settings(self):
-        self.cfg.update(
-            custom_terms=self.custom_var.get().strip(),
-            mask_hosts=self.hosts_var.get(),
-            mask_ips=self.ips_var.get(),
-            mask_emails=self.emails_var.get(),
-            mask_paths=self.paths_var.get(),
-            reversible=self.reversible_var.get(),
-            highlight_diff=self.highlight_var.get(),
-        )
-        try:
-            save_config(self.cfg)
-        except OSError as ex:
-            self.status_var.set(f"WARNING: could not save config: {ex}")
-
-    # ---- actions ---------------------------------------------------------
-    def sanitize_clicked(self):
-        text = self._get(self.in_box)
-        if not text.strip():
-            return
-        self._set(self.out_box, self._run_sanitize(text))
-        self._highlight(self.out_box)
-        self.status_var.set(self.san.summary() + "  - always skim the result before sending.")
-
-    def paste_sanitize_copy(self):
-        try:
-            text = self.root.clipboard_get()
-        except tk.TclError:
-            messagebox.showinfo("Clipboard", "Clipboard is empty or not text.")
-            return
-        self._set(self.in_box, text)
-        out = self._run_sanitize(text)
-        self._set(self.out_box, out)
-        self._highlight(self.out_box)
-        self._copy(self.out_box)
-        self.status_var.set(self.san.summary() + "  - sanitized text is now on your clipboard.")
-
-    def restore_clicked(self):
-        text = self._get(self.ai_box)
-        if not text.strip():
-            return
-        if not self.san.rev:
-            messagebox.showinfo("Restore", "No mapping in memory. Sanitize something first or load a saved mapping.")
-            return
-        out, unknown = self.san.restore(text)
-        self._set(self.restored_box, out)
-        msg = "Restored."
-        if unknown:
-            msg += f" Unknown placeholders left as-is: {', '.join(unknown)}"
-        self.status_var.set(msg)
-
-    def paste_restore(self):
-        try:
-            self._set(self.ai_box, self.root.clipboard_get())
-        except tk.TclError:
-            messagebox.showinfo("Clipboard", "Clipboard is empty or not text.")
-            return
-        self.restore_clicked()
-
-    def save_mapping(self):
-        if not self.san.rev:
-            messagebox.showinfo("Mapping", "Nothing to save yet.")
-            return
-        if not messagebox.askokcancel(
-            "Save Mapping",
-            "The mapping file contains your REAL secrets in plain text.\n"
-            "Keep it local, never send it to an AI, and delete it when done.",
-        ):
-            return
-        path = filedialog.asksaveasfilename(
-            title="Save mapping", defaultextension=".json", initialfile="sanitizer_map.json", initialdir=BASE_DIR
-        )
-        if path:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.san.rev, f, indent=2, ensure_ascii=False)
-            self.status_var.set(f"Mapping saved: {path}")
-
-    def load_mapping(self):
-        path = filedialog.askopenfilename(title="Load mapping", filetypes=[("JSON", "*.json"), ("All", "*.*")])
-        if not path:
-            return
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.san.load_map(data)
-            self.status_var.set(f"Mapping loaded: {len(self.san.rev)} entries in memory.")
-        except (OSError, ValueError) as ex:
-            messagebox.showerror("Mapping", f"Could not load mapping:\n\n{ex}")
-
-    def reset_mapping(self):
-        if messagebox.askyesno("Reset Mapping", "Forget all placeholder mappings? Old AI replies can no longer be restored."):
-            self.san.reset()
-            self.status_var.set("Mapping cleared.")
-
-    # ---- clipboard watcher ----------------------------------------------
-    def on_watch_toggle(self):
-        if self.watch_var.get():
-            try:
-                self._last_clip = self.root.clipboard_get()  # ignore what is already copied
-            except tk.TclError:
-                self._last_clip = None
-            self.status_var.set("Clipboard watch ON: new copied text is replaced with its sanitized version.")
-        else:
-            self.status_var.set("Clipboard watch OFF.")
-
-    def _poll_clipboard(self):
-        try:
-            if self.watch_var.get():
-                try:
-                    clip = self.root.clipboard_get()
-                except tk.TclError:
-                    clip = None
-                if clip and clip != self._last_clip:
-                    out = self._run_sanitize(clip)
-                    self._set(self.in_box, clip)
-                    self._set(self.out_box, out)
-                    self._highlight(self.out_box)
-                    if out != clip:
-                        self.root.clipboard_clear()
-                        self.root.clipboard_append(out)
-                        self.root.update()
-                    self._last_clip = out
-                    self.status_var.set("Clipboard: " + self.san.summary())
-        finally:
-            self.root.after(CLIP_POLL_MS, self._poll_clipboard)
-
-    def on_close(self):
-        self.save_settings()
-        self.root.destroy()
-
-class PlusApp(App):
-    """Adds the summary card, edit shortcuts and history."""
-
-    def _build_ui(self):
-        super()._build_ui()
-        nb = next(w for w in self.root.winfo_children() if isinstance(w, ttk.Notebook))
-        self.nb = nb
-
-        # ---- summary card (badge at top right) ----
-        card = tk.Frame(self.root, bg="white", highlightthickness=1, highlightbackground="#cbd5e1")
-        card.pack(fill="x", padx=10, pady=(2, 4), before=nb)
-        head = tk.Frame(card, bg="white")
-        head.pack(fill="x", padx=12, pady=(6, 0))
-        tk.Label(head, text="Sanitize summary", font=("Segoe UI Semibold", 10), bg="white").pack(side="left")
-        self.badge = tk.Label(head, font=("Segoe UI Semibold", 9), padx=8, pady=1)
-        self.badge.pack(side="right")
-        self.counts_bar = tk.Frame(card, bg="white")
-        self.counts_bar.pack(fill="x", padx=4, pady=(2, 6))
-        self._show_summary(None)
-
-        # ---- shortcuts ----
-        for box in (self.in_box, self.out_box, self.ai_box, self.restored_box):
-            box.config(undo=True, maxundo=-1)
-            self._bind_keys(box)
-
-        # ---- history tab ----
-        self.history = self._load_history()
-        tab = tk.Frame(nb)
-        nb.add(tab, text="  History  ")
-        bar = tk.Frame(tab)
-        bar.pack(side="bottom", pady=6)
-        self._btn(bar, "Open Selected", self.open_history, "#28a745", "#218838", bold=True)
-        self._btn(bar, "Clear History", self.clear_history, "#A71D2A", "#8B1722")
-        self.tree = ttk.Treeview(tab, columns=("time", "count", "preview"), show="headings")
-        for col, text, width in (("time", "Time", 150), ("count", "Masked", 80), ("preview", "Sanitized text", 700)):
-            self.tree.heading(col, text=text, anchor="w")
-            self.tree.column(col, width=width, anchor="w", stretch=col == "preview")
-        self.tree.pack(fill="both", expand=True, padx=8, pady=(8, 0))
-        self.tree.bind("<Double-1>", lambda _e: self.open_history())
-        self.tree.bind("<Return>", lambda _e: self.open_history())
-        self._fill_history()
-
-    # ---- summary ----
-    def _show_summary(self, stats):
-        total = sum((stats or {}).values())
-        if stats is None:
-            text, fg, bg = "Not run yet", "#6b7280", "#f1f5f9"
-        elif total:
-            text, fg, bg = f"\u2714 {total} item(s) masked", "#15803d", "#dcfce7"
-        else:
-            text, fg, bg = "\u26a0 Nothing masked", "#b45309", "#fef3c7"
-        self.badge.config(text=text, fg=fg, bg=bg)
-        for w in self.counts_bar.winfo_children():
-            w.destroy()
-        for title, number in [("Total", total)] + sorted((stats or {}).items()):
-            item = tk.Frame(self.counts_bar, bg="white")
-            item.pack(side="left", padx=10)
-            tk.Label(item, text=number, font=("Segoe UI Semibold", 13), bg="white",
-                     fg="#2563eb" if number else "#1f2d3d").pack(anchor="w")
-            tk.Label(item, text=title, font=("Segoe UI", 9), bg="white", fg="#6b7280").pack(anchor="w")
-
-    # ---- shortcuts ----
-    def _bind_keys(self, box):
-        def undo_redo(action):
-            try:
-                action()
-            except tk.TclError:
-                pass  # nothing left to undo / redo
-            self._highlight(box)
-
-        def select_all():
-            box.tag_add("sel", "1.0", "end-1c")
-
-        keys = {
-            "c": lambda: box.event_generate("<<Copy>>"),
-            "x": lambda: box.event_generate("<<Cut>>"),
-            "v": lambda: box.event_generate("<<Paste>>"),
-            "z": lambda: undo_redo(box.edit_undo),
-            "y": lambda: undo_redo(box.edit_redo),
-            "a": select_all,
-        }
-        for key, action in keys.items():
-            for k in (key, key.upper()):  # upper case = Caps Lock on
-                box.bind(f"<Control-{k}>", lambda _e, a=action: (a(), "break")[1])
-        box.bind("<<Copy>>", lambda _e: self._own_copy(box, cut=False))
-        box.bind("<<Cut>>", lambda _e: self._own_copy(box, cut=True))
-
-    def _own_copy(self, box, cut):
-        """Copies made inside this app must not be re-sanitized by the clipboard watcher."""
-        if box.tag_ranges("sel"):
-            text = box.get("sel.first", "sel.last")
-            self.root.clipboard_clear()
-            self.root.clipboard_append(text)
-            self._last_clip = text
-            if cut:
-                box.delete("sel.first", "sel.last")
-        return "break"
-
-    @staticmethod
-    def _set(box, text):
-        """Replace the content as ONE undo step."""
-        box.config(autoseparators=False)
-        box.edit_separator()
-        box.delete("1.0", "end")
-        box.insert("1.0", text)
-        box.edit_separator()
-        box.config(autoseparators=True)
-
-    def _clear(self, *boxes):
-        for b in boxes:
-            self._set(b, "")
-        if self.in_box in boxes:
-            self._show_summary(None)
-
-    # ---- history ----
-    def _run_sanitize(self, text):
-        out = super()._run_sanitize(text)
-        self._show_summary(self.san.stats)
-        if self.san.stats and not (self.history and self.history[0]["output"] == out):
-            self.history.insert(0, {"time": time.strftime("%d-%b-%Y %H:%M:%S"), "output": out,
-                                    "stats": dict(self.san.stats), "original": text})
-            del self.history[MAX_HISTORY:]
-            self._save_history()
-            self._fill_history()
-        return out
-
-    @staticmethod
-    def _load_history():
-        try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return [h for h in data if isinstance(h, dict) and {"time", "output", "stats"} <= h.keys()]
-        except (OSError, ValueError, TypeError):
-            return []
-
-    def _save_history(self):
-        # "original" holds real secrets, so it stays in memory and is never written to disk
-        safe = [{k: v for k, v in h.items() if k != "original"} for h in self.history]
-        try:
-            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(safe, f, indent=2, ensure_ascii=False)
-        except OSError as ex:
-            self.status_var.set(f"WARNING: could not save history: {ex}")
-
-    def _fill_history(self):
-        self.tree.delete(*self.tree.get_children())
-        for i, h in enumerate(self.history):
-            self.tree.insert("", "end", iid=str(i), values=(
-                h["time"], sum(h["stats"].values()), " ".join(h["output"].split())[:150]))
-
-    def open_history(self):
-        sel = self.tree.selection()
-        if not sel:
-            return
-        h = self.history[int(sel[0])]
-        self._set(self.in_box, h.get("original", ""))
-        self._set(self.out_box, h["output"])
-        self._highlight(self.out_box)
-        self._show_summary(h["stats"])
-        self.nb.select(0)
-        self.status_var.set("Loaded from history." if "original" in h
-                            else "Loaded sanitized text only (originals are not kept after closing).")
-
-    def clear_history(self):
-        if messagebox.askyesno("Clear History", "Delete all sanitize history?"):
-            self.history = []
-            self._save_history()
-            self._fill_history()
-
-# Paste this block ABOVE "def main():" (below PlusApp) and change  PlusApp(root)  to  ThemedApp(root)
 FONT = "Segoe UI"
 COLOR_BG, COLOR_TEXT, COLOR_BORDER = "#eef1f5", "#1f2d3d", "#cbd5e1"
 COLOR_ACCENT, COLOR_CHECK = "#2563eb", "#6366f1"
-BUTTON_COLORS = {  # old colour -> (new colour, hover)
-    "#28a745": ("#16a34a", "#138f41"), "#87CEEB": ("#2563eb", "#2057cf"),
-    "#FFD8A8": ("#ea580c", "#ce4d0b"), "#1E7B34": ("#0d9488", "#0b8278"),
-    "#A71D2A": ("#dc2626", "#c12121"),
-}
+GREEN, BLUE = ("#16a34a", "#138f41"), ("#2563eb", "#2057cf")  # (colour, hover)
+ORANGE, TEAL, RED = ("#ea580c", "#ce4d0b"), ("#0d9488", "#0b8278"), ("#dc2626", "#c12121")
 
 
 class ModernCheck(tk.Frame):
@@ -882,37 +408,567 @@ class ModernCheck(tk.Frame):
             c.create_line(s * .28, s * .52, s * .43, s * .67, s * .73, s * .33,
                           fill="white", width=2, capstyle="round", joinstyle="round")
 
-class ThemedApp(PlusApp):
-    """SP generator look, and history opens in the Restore tab."""
 
-    def _build_ui(self):
-        super()._build_ui()
-
-        buttons, pending = [], [self.root]
-        while pending:
-            w = pending.pop()
-            pending.extend(w.winfo_children())
-            if isinstance(w, tk.Button):
-                buttons.append(w)
-        for b in buttons:
-            if b.cget("text") == "Clear":
-                self._btn(b.master, "Clear All", self.clear_all, "#FFD8A8", "#F5C48A")
-            elif b.cget("text") == "Clear History":
-                self._btn(b.master, "Delete Selected", self.delete_history, "#A71D2A", "#8B1722")
-                self._btn(b.master, "Undo Delete", self.undo_delete, "#1E7B34", "#17632A")
+class ThemedApp:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_config()
+        self.san = Sanitizer()
+        self._last_clip = None
         self.deleted = []
-        self.tree.bind("<Delete>", lambda _e: self.delete_history())
-        for key in ("<Control-z>", "<Control-Z>"):
-            self.tree.bind(key, lambda _e: self.undo_delete())
 
-        self._apply_theme()
+        root.title(APP_TITLE)
+        root.configure(bg=COLOR_BG)
+        self._center(root, 1100, 700)
+
+        self.custom_var = tk.StringVar(value=self.cfg["custom_terms"])
+        self.hosts_var = tk.BooleanVar(value=self.cfg["mask_hosts"])
+        self.ips_var = tk.BooleanVar(value=self.cfg["mask_ips"])
+        self.emails_var = tk.BooleanVar(value=self.cfg["mask_emails"])
+        self.paths_var = tk.BooleanVar(value=self.cfg["mask_paths"])
+        self.reversible_var = tk.BooleanVar(value=self.cfg["reversible"])
+        self.highlight_var = tk.BooleanVar(value=self.cfg["highlight_diff"])
+        self.highlight_var.trace_add("write", lambda *a: self._highlight(self.out_box))
+        self.watch_var = tk.BooleanVar(value=False)
+        self.status_var = tk.StringVar(value="Paste text on the left and click Sanitize.")
+
+        self.history = self._load_history()
+        self._build_ui()
+        self._restore_mapping_state()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(CLIP_POLL_MS, self._poll_clipboard)
+
+    def _restore_mapping_state(self):
+        seen = {}
+        for h in self.history:
+            for key, value in h.get("map", {}).items():
+                seen.setdefault(key, set()).add(value)
+        # load only keys that mean exactly one value, never guess
+        self.san.load_map({k: next(iter(v)) for k, v in seen.items() if len(v) == 1})
+
+        used = [p for h in self.history for p in PLACEHOLDER_RE.findall(h["output"])]
+        used += [k.strip("[]") for k in seen]
+        try:
+            with open(COUNTER_FILE, "r", encoding="utf-8") as f:
+                used += [f"{cat}_{n}" for cat, n in json.load(f).items()]
+        except (OSError, ValueError):
+            pass  # first run
+        for item in used:
+            cat, n = item.rsplit("_", 1)
+            self.san.counts[cat] = max(self.san.counts.get(cat, 0), int(n))
+
+    @staticmethod
+    def _center(root, width, height):
+        root.update_idletasks()
+        x = (root.winfo_screenwidth() // 2) - (width // 2)
+        y = (root.winfo_screenheight() // 2) - (height // 2)
+        root.geometry(f"{width}x{height}+{x}+{y}")
+
+    # ---- layout ----------------------------------------------------------
+    def _build_ui(self):
+        self._style()
+        self._build_options()
+        self._build_summary_card()
+
+        self.nb = ttk.Notebook(self.root)
+        self.nb.pack(fill="both", expand=True, padx=10, pady=4)
+        self._build_sanitize_tab()
+        self._build_restore_tab()
+        self._build_history_tab()
+        self._label(self.root, textvariable=self.status_var, anchor="w", fg="gray25").pack(
+            fill="x", padx=12, pady=(0, 8))
+
+        for box in (self.in_box, self.out_box, self.ai_box, self.restored_box):
+            self._bind_keys(box)
         self._sync_panes(self.in_box, self.out_box)
         self._sync_panes(self.ai_box, self.restored_box)
+
+    @staticmethod
+    def _style():
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TNotebook", background=COLOR_BG, borderwidth=0)
+        style.configure("TNotebook.Tab", font=(FONT, 10, "bold"), padding=(14, 5),
+                        background="#dbe2ea", foreground="#6b7280", borderwidth=0)
+        style.map("TNotebook.Tab", background=[("selected", "white")],
+                  foreground=[("selected", COLOR_ACCENT)], expand=[("selected", [0, 0, 0, 0])])
+        style.configure("TScrollbar", background=COLOR_BORDER, troughcolor=COLOR_BG, bordercolor=COLOR_BG,
+                        lightcolor=COLOR_BORDER, darkcolor=COLOR_BORDER, arrowcolor="#6b7280")
+        style.configure("Treeview", font=(FONT, 10), rowheight=24, background="#fafbfc",
+                        fieldbackground="#fafbfc", foreground=COLOR_TEXT)
+        style.configure("Treeview.Heading", font=(FONT, 10, "bold"))
+
+    @staticmethod
+    def _label(parent, bold=False, **kw):
+        return tk.Label(parent, bg=COLOR_BG, font=(FONT, 9, "bold" if bold else "normal"), **kw)
+
+    def _build_options(self):
+        top = tk.Frame(self.root, bg=COLOR_BG)
+        top.pack(fill="x", padx=10, pady=(10, 4))
+        top.columnconfigure(1, weight=1)
+        self._label(top, text="Always mask:").grid(row=0, column=0, sticky="w")
+        tk.Entry(top, textvariable=self.custom_var, font=(FONT, 10), relief="flat", bd=0,
+                 highlightthickness=1, highlightbackground=COLOR_BORDER,
+                 highlightcolor=COLOR_ACCENT).grid(row=0, column=1, sticky="ew", padx=5, ipady=4)
+        self._label(top, text="company / server / project names; separate with ;", fg="gray40").grid(
+            row=0, column=2, sticky="w")
+
+        opts = tk.Frame(top, bg=COLOR_BG)
+        opts.grid(row=1, column=0, columnspan=3, sticky="w", pady=4)
+        for text, var in (
+            ("Hosts / domains", self.hosts_var),
+            ("IPs", self.ips_var),
+            ("Emails", self.emails_var),
+            ("URL paths", self.paths_var),
+            ("Highlight changes", self.highlight_var),
+            ("Reversible (placeholders). Untick for plain xxx", self.reversible_var),
+        ):
+            ModernCheck(opts, text, var).pack(side="left", padx=(0, 12))
+        ModernCheck(opts, "Watch clipboard (auto-sanitize anything I copy)", self.watch_var,
+                    self.on_watch_toggle, RED[0], True).pack(side="left", padx=(12, 0))
+
+    def _build_summary_card(self):
+        card = tk.Frame(self.root, bg="white", highlightthickness=1, highlightbackground=COLOR_BORDER)
+        card.pack(fill="x", padx=10, pady=(2, 4))
+        head = tk.Frame(card, bg="white")
+        head.pack(fill="x", padx=12, pady=(6, 0))
+        tk.Label(head, text="Sanitize summary", font=("Segoe UI Semibold", 10), bg="white").pack(side="left")
+        self.badge = tk.Label(head, font=("Segoe UI Semibold", 9), padx=8, pady=1)
+        self.badge.pack(side="right")
+        self.counts_bar = tk.Frame(card, bg="white")
+        self.counts_bar.pack(fill="x", padx=4, pady=(2, 6))
+        self._show_summary(None)
+
+    def _tab(self, title):
+        tab = tk.Frame(self.nb, bg=COLOR_BG)
+        self.nb.add(tab, text=f"  {title}  ")
+        return tab
+
+    def _pane_pair(self, tab, left_title, right_title):
+        tab.columnconfigure(0, weight=1)
+        tab.columnconfigure(1, weight=1)
+        tab.rowconfigure(0, weight=1)
+        boxes = []
+        for col, title in enumerate((left_title, right_title)):
+            f = tk.Frame(tab, bg=COLOR_BG)
+            f.grid(row=0, column=col, sticky="nsew", padx=4, pady=4)
+            self._label(f, bold=True, text=title).pack(anchor="w")
+            box = tk.Text(f, font=("Consolas", 10), wrap="none", undo=True, maxundo=-1,
+                          bg="#fafbfc", fg=COLOR_TEXT, relief="flat", bd=0, highlightthickness=1,
+                          highlightbackground=COLOR_BORDER, highlightcolor=COLOR_ACCENT,
+                          selectbackground="#bfdbfe", padx=8, pady=8)
+            box.vbar = ttk.Scrollbar(f, orient="vertical", command=box.yview)
+            box.vbar.pack(side="right", fill="y")
+            box.pack(side="left", fill="both", expand=True)
+            boxes.append(box)
+        return boxes
+
+    def _button_bar(self, tab, buttons):
+        bar = tk.Frame(tab, bg=COLOR_BG)
+        for text, cmd, colors in buttons:
+            bg, hover = colors
+            b = tk.Button(bar, text=text, command=cmd, bg=bg, fg="white", activebackground=hover,
+                          activeforeground="white", relief="flat", bd=0, font=(FONT, 9, "bold"),
+                          padx=14, pady=6, cursor="hand2")
+            b.pack(side="left", padx=4)
+            b.bind("<Enter>", lambda _e, b=b, c=hover: b.config(bg=c))
+            b.bind("<Leave>", lambda _e, b=b, c=bg: b.config(bg=c))
+        return bar
+
+    def _build_sanitize_tab(self):
+        tab = self._tab("Sanitize (before sending)")
+        self.in_box, self.out_box = self._pane_pair(tab, "Original (paste here)", "Sanitized (safe to send)")
+        self.out_box.tag_configure("diff", background="#FFF3A3", foreground="#8A1C1C")
+        self._button_bar(tab, (
+            ("Sanitize  >", self.sanitize_clicked, GREEN),
+            ("Paste & Sanitize & Copy", self.paste_sanitize_copy, GREEN),
+            ("Copy Sanitized", lambda: self._copy(self.out_box), BLUE),
+            ("Clear", lambda: self._clear(self.in_box, self.out_box), ORANGE),
+            ("Clear All", self.clear_all, ORANGE),
+        )).grid(row=2, column=0, columnspan=2, pady=6)
+
+    def _build_restore_tab(self):
+        tab = self._tab("Restore (AI reply)")
+        self.ai_box, self.restored_box = self._pane_pair(tab, "AI response (paste here)", "Restored with real values")
+        self.ai_box.tag_configure("diff", background="#FFF3A3", foreground="#8A1C1C")
+        self._button_bar(tab, (
+            ("Restore Originals  >", self.restore_clicked, GREEN),
+            ("Paste & Restore", self.paste_restore, GREEN),
+            ("Copy Restored", lambda: self._copy(self.restored_box), BLUE),
+            ("Clear", lambda: self._clear(self.ai_box, self.restored_box), ORANGE),
+            ("Clear All", self.clear_all, ORANGE),
+        )).grid(row=2, column=0, columnspan=2, pady=6)
+
+    def _build_history_tab(self):
+        tab = self._tab("History")
+        self._button_bar(tab, (
+            ("Open Selected", self.open_history, GREEN),
+            ("Clear History", self.clear_history, RED),
+            ("Delete Selected", self.delete_history, RED),
+            ("Undo Delete", self.undo_delete, TEAL),
+        )).pack(side="bottom", pady=6)
+        self.tree = ttk.Treeview(tab, columns=("time", "count", "preview"), show="headings")
+        for col, text, width in (("time", "Time", 150), ("count", "Masked", 80), ("preview", "Sanitized text", 700)):
+            self.tree.heading(col, text=text, anchor="w")
+            self.tree.column(col, width=width, anchor="w", stretch=col == "preview")
+        self.tree.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+        for event in ("<Double-1>", "<Return>"):
+            self.tree.bind(event, lambda _e: self.open_history())
+        self.tree.bind("<Delete>", lambda _e: self.delete_history())
+        for event in ("<Control-z>", "<Control-Z>"):
+            self.tree.bind(event, lambda _e: self.undo_delete())
+        self._fill_history()
+
+    def _sync_panes(self, left, right):
+        from tkinter import font as tkfont
+        boxes = (left, right)
+        tab = left.master.master
+        state = {"col": 0, "active": left}
+        char = tkfont.Font(font=left.cget("font")).measure("0")
+
+        def metrics():
+            longest = max(len(line.expandtabs()) for b in boxes for line in self._get(b).split("\n"))
+            visible = max(1, (min(b.winfo_width() for b in boxes) - 20) // char)
+            return max(1, longest + 2), visible
+
+        def scroll(col):  # both panes go to the same character column
+            longest, visible = metrics()
+            state["col"] = max(0, min(int(col), longest - visible))
+            for b in boxes:
+                b.xview_moveto(0)
+                b.xview_scroll(state["col"], "units")
+            draw()
+
+        def draw():
+            longest, visible = metrics()
+            if state["col"] > max(0, longest - visible):
+                scroll(state["col"])
+                return
+            bar.set(state["col"] / longest, min(1.0, (state["col"] + visible) / longest))
+
+        def command(action, value, unit=None):
+            longest, visible = metrics()
+            if action == "moveto":
+                scroll(float(value) * longest)
+            else:
+                scroll(state["col"] + int(value) * (visible if unit == "pages" else 4))
+
+        def wheel(event):
+            scroll(state["col"] + (-8 if event.delta > 0 else 8))
+            return "break"
+
+        bar = ttk.Scrollbar(tab, orient="horizontal", command=command)
+        bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=4)
+
+        for box, other in ((left, right), (right, left)):
+            def on_y(first, last, src=box, dst=other):
+                src.vbar.set(first, last)
+                if state["active"] is src and self._get(src) and self._get(dst):
+                    dst.yview_moveto(first)
+
+            box.config(yscrollcommand=on_y, xscrollcommand=lambda *_: self.root.after_idle(draw))
+            for w in (box, box.vbar):
+                w.bind("<Enter>", lambda _e, b=box: state.update(active=b), add="+")
+            box.bind("<Shift-MouseWheel>", wheel)
+
+    # ---- text helpers ----------------------------------------------------
+    @staticmethod
+    def _get(box):
+        return box.get("1.0", "end-1c")
+
+    @staticmethod
+    def _set(box, text):
+        """Replace the content as ONE undo step."""
+        box.config(autoseparators=False)
+        box.edit_separator()
+        box.delete("1.0", "end")
+        box.insert("1.0", text)
+        box.edit_separator()
+        box.config(autoseparators=True)
+
+    def _clear(self, *boxes):
+        for b in boxes:
+            self._set(b, "")
+        if self.in_box in boxes:
+            self._show_summary(None)
 
     def clear_all(self):
         """Empties all four boxes. Mapping and history are kept."""
         self._clear(self.in_box, self.out_box, self.ai_box, self.restored_box)
         self.status_var.set("Sanitize and Restore tabs cleared.")
+
+    def _highlight(self, box):
+        box.tag_remove("diff", "1.0", "end")
+        if not self.highlight_var.get():
+            return
+        for m in HILITE_RE.finditer(self._get(box)):
+            box.tag_add("diff", f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+
+    def _set_clipboard(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update()
+        self._last_clip = text
+
+    def _copy(self, box):
+        self._set_clipboard(self._get(box))
+        self.status_var.set("Copied to clipboard.")
+
+    # ---- shortcuts -------------------------------------------------------
+    def _bind_keys(self, box):
+        def undo_redo(action):
+            try:
+                action()
+            except tk.TclError:
+                pass  # nothing left to undo / redo
+            self._highlight(box)
+
+        keys = {
+            "c": lambda: box.event_generate("<<Copy>>"),
+            "x": lambda: box.event_generate("<<Cut>>"),
+            "v": lambda: box.event_generate("<<Paste>>"),
+            "z": lambda: undo_redo(box.edit_undo),
+            "y": lambda: undo_redo(box.edit_redo),
+            "a": lambda: box.tag_add("sel", "1.0", "end-1c"),
+        }
+        for key, action in keys.items():
+            for k in (key, key.upper()):  # upper case = Caps Lock on
+                box.bind(f"<Control-{k}>", lambda _e, a=action: (a(), "break")[1])
+        box.bind("<<Copy>>", lambda _e: self._own_copy(box, cut=False))
+        box.bind("<<Cut>>", lambda _e: self._own_copy(box, cut=True))
+
+    def _own_copy(self, box, cut):
+        """Copies made inside this app must not be re-sanitized by the clipboard watcher."""
+        if box.tag_ranges("sel"):
+            self._set_clipboard(box.get("sel.first", "sel.last"))
+            if cut:
+                box.delete("sel.first", "sel.last")
+        return "break"
+
+    # ---- settings --------------------------------------------------------
+    def _options(self):
+        custom = [t.strip() for t in re.split(r"[;,\n]+", self.custom_var.get()) if t.strip()]
+        return {
+            "custom": custom,
+            "hosts": self.hosts_var.get(),
+            "ips": self.ips_var.get(),
+            "emails": self.emails_var.get(),
+            "paths": self.paths_var.get(),
+        }
+
+    def save_settings(self):
+        self.cfg.update(
+            custom_terms=self.custom_var.get().strip(),
+            mask_hosts=self.hosts_var.get(),
+            mask_ips=self.ips_var.get(),
+            mask_emails=self.emails_var.get(),
+            mask_paths=self.paths_var.get(),
+            reversible=self.reversible_var.get(),
+            highlight_diff=self.highlight_var.get(),
+        )
+        try:
+            save_config(self.cfg)
+        except OSError as ex:
+            self.status_var.set(f"WARNING: could not save config: {ex}")
+        try:
+            with open(COUNTER_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.san.counts, f)  # numbers only, no secrets
+        except OSError as ex:
+            self.status_var.set(f"WARNING: could not save counters: {ex}")
+
+    def on_close(self):
+        self.save_settings()
+        self.root.destroy()
+
+    # ---- sanitize --------------------------------------------------------
+    def _run_sanitize(self, text):
+        out = self.san.sanitize(text, self._options(), not self.reversible_var.get())
+        self.save_settings()
+        self._show_summary(self.san.stats)
+        if self.san.stats:
+            self._add_history(text, out)
+        return out
+
+    def sanitize_clicked(self):
+        text = self._get(self.in_box)
+        if not text.strip():
+            return
+        self._set(self.out_box, self._run_sanitize(text))
+        self._highlight(self.out_box)
+        self.status_var.set(self.san.summary() + "  - always skim the result before sending.")
+
+    def paste_sanitize_copy(self):
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            messagebox.showinfo("Clipboard", "Clipboard is empty or not text.")
+            return
+        self._set(self.in_box, text)
+        self._set(self.out_box, self._run_sanitize(text))
+        self._highlight(self.out_box)
+        self._copy(self.out_box)
+        self.status_var.set(self.san.summary() + "  - sanitized text is now on your clipboard.")
+
+    def _show_summary(self, stats):
+        total = sum((stats or {}).values())
+        if stats is None:
+            text, fg, bg = "Not run yet", "#6b7280", "#f1f5f9"
+        elif total:
+            text, fg, bg = f"\u2714 {total} item(s) masked", "#15803d", "#dcfce7"
+        else:
+            text, fg, bg = "\u26a0 Nothing masked", "#b45309", "#fef3c7"
+        self.badge.config(text=text, fg=fg, bg=bg)
+        for w in self.counts_bar.winfo_children():
+            w.destroy()
+        for title, number in [("Total", total)] + sorted((stats or {}).items()):
+            item = tk.Frame(self.counts_bar, bg="white")
+            item.pack(side="left", padx=10)
+            tk.Label(item, text=number, font=("Segoe UI Semibold", 13), bg="white",
+                     fg=COLOR_ACCENT if number else COLOR_TEXT).pack(anchor="w")
+            tk.Label(item, text=title, font=(FONT, 9), bg="white", fg="#6b7280").pack(anchor="w")
+
+    # ---- restore ---------------------------------------------------------
+    def restore_clicked(self):
+        text = self._get(self.ai_box)
+        entry = next((h for h in self.history if h["output"].strip() == text.strip()), None)
+        if entry and "map" in entry:
+            temp = Sanitizer()
+            temp.rev = entry["map"]
+            self._set(self.restored_box, temp.restore(text)[0])
+            self.status_var.set("Restored using this item's own mapping.")
+            return
+        if entry and not messagebox.askyesno(
+                "No Saved Mapping",
+                "This history item has no saved mapping, so the current one may insert WRONG values.\n\nContinue?",
+                icon="warning", default="no"):
+            return
+        if not text.strip():
+            return
+        if not self.san.rev:
+            messagebox.showinfo("Restore", "No mapping in memory. Sanitize something first.")
+            return
+        out, unknown = self.san.restore(text)
+        self._set(self.restored_box, out)
+        msg = "Restored."
+        if unknown:
+            msg += f" Unknown placeholders left as-is: {', '.join(unknown)}"
+        self.status_var.set(msg)
+
+    def paste_restore(self):
+        try:
+            self._set(self.ai_box, self.root.clipboard_get())
+        except tk.TclError:
+            messagebox.showinfo("Clipboard", "Clipboard is empty or not text.")
+            return
+        self.restore_clicked()
+
+    # ---- clipboard watcher -----------------------------------------------
+    def on_watch_toggle(self):
+        if self.watch_var.get():
+            try:
+                self._last_clip = self.root.clipboard_get()  # ignore what is already copied
+            except tk.TclError:
+                self._last_clip = None
+            self.status_var.set("Clipboard watch ON: new copied text is replaced with its sanitized version.")
+        else:
+            self.status_var.set("Clipboard watch OFF.")
+
+    def _poll_clipboard(self):
+        try:
+            if self.watch_var.get():
+                try:
+                    clip = self.root.clipboard_get()
+                except tk.TclError:
+                    clip = None
+                if clip and clip != self._last_clip:
+                    out = self._run_sanitize(clip)
+                    self._set(self.in_box, clip)
+                    self._set(self.out_box, out)
+                    self._highlight(self.out_box)
+                    if out != clip:
+                        self._set_clipboard(out)
+                    self._last_clip = out
+                    self.status_var.set("Clipboard: " + self.san.summary())
+        finally:
+            self.root.after(CLIP_POLL_MS, self._poll_clipboard)
+
+    # ---- history ---------------------------------------------------------
+    def _add_history(self, original, out):
+        if not (self.history and self.history[0]["output"] == out):
+            self.history.insert(0, {"time": time.strftime("%d-%b-%Y %H:%M:%S"), "output": out,
+                                    "stats": dict(self.san.stats)})
+            del self.history[MAX_HISTORY:]
+        used, todo = {}, PLACEHOLDER_RE.findall(out)
+        while todo:  # includes placeholders nested inside values
+            key = f"[{todo.pop()}]"
+            if key in self.san.rev and key not in used:
+                used[key] = self.san.rev[key]
+                todo += PLACEHOLDER_RE.findall(used[key])
+        self.history[0].update(original=original, map=used)
+        self._save_history()
+        self._fill_history()
+
+    @staticmethod
+    def _load_history():
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            items = [h for h in data if isinstance(h, dict) and {"time", "output", "stats"} <= h.keys()]
+        except (OSError, ValueError, TypeError):
+            return []
+        for h in items:
+            if "locked" in h:
+                try:
+                    blob = base64.b64decode(h["locked"])
+                    h["map"] = json.loads(win32crypt.CryptUnprotectData(blob, None, None, None, 0)[1])
+                    del h["locked"]
+                except Exception:
+                    pass  # saved by another Windows user or PC
+        return items
+
+    def _save_history(self):
+        # "original" is never written to disk; "map" is written only encrypted
+        safe = []
+        for h in self.history:
+            item = {k: v for k, v in h.items() if k not in ("original", "map")}
+            if "map" in h:
+                blob = win32crypt.CryptProtectData(json.dumps(h["map"]).encode(), None, None, None, None, 0)
+                item["locked"] = base64.b64encode(blob).decode()
+            safe.append(item)
+        try:
+            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+                json.dump(safe, f, indent=2, ensure_ascii=False)
+        except OSError as ex:
+            self.status_var.set(f"WARNING: could not save history: {ex}")
+
+    def _fill_history(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, h in enumerate(self.history):
+            self.tree.insert("", "end", iid=str(i), values=(
+                h["time"], sum(h["stats"].values()), " ".join(h["output"].split())[:150]))
+
+    def open_history(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        h = self.history[int(sel[0])]
+        self._set(self.ai_box, h["output"])
+        self._highlight(self.ai_box)
+        restored = ""
+        if not PLACEHOLDER_RE.search(h["output"]):
+            msg = "Plain xxx masking cannot be restored."
+        elif "map" in h:
+            temp = Sanitizer()
+            temp.rev = h["map"]
+            restored, _unknown = temp.restore(h["output"])
+            msg = "Restored from history."
+        else:
+            # never guess with the current mapping: the same placeholder may mean another value now
+            msg = "No saved mapping for this item, so it cannot be restored from history."
+        self._set(self.restored_box, restored)
+        self._show_summary(h["stats"])
+        self.nb.select(1)
+        self.status_var.set(msg)
 
     def delete_history(self):
         selected = {int(i) for i in self.tree.selection()}
@@ -943,229 +999,6 @@ class ThemedApp(PlusApp):
         self._fill_history()
         self.status_var.set("Delete undone.")
 
-    # ---- look ------------------------------------------------------------
-    def _apply_theme(self):
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("TNotebook", background=COLOR_BG, borderwidth=0)
-        style.configure("TNotebook.Tab", font=(FONT, 10, "bold"), padding=(14, 5),
-                        background="#dbe2ea", foreground="#6b7280", borderwidth=0)
-        style.map("TNotebook.Tab", background=[("selected", "white")],
-                  foreground=[("selected", COLOR_ACCENT)], expand=[("selected", [0, 0, 0, 0])])
-        style.configure("TScrollbar", background=COLOR_BORDER, troughcolor=COLOR_BG, bordercolor=COLOR_BG,
-                        lightcolor=COLOR_BORDER, darkcolor=COLOR_BORDER, arrowcolor="#6b7280")
-        style.configure("Treeview", font=(FONT, 10), rowheight=24, background="#fafbfc",
-                        fieldbackground="#fafbfc", foreground=COLOR_TEXT)
-        style.configure("Treeview.Heading", font=(FONT, 10, "bold"))
-        self.root.configure(bg=COLOR_BG)
-
-        variables = {str(v): v for v in (self.hosts_var, self.ips_var, self.emails_var, self.paths_var,
-                                         self.highlight_var, self.reversible_var, self.watch_var)}
-        pending = list(self.root.winfo_children())
-        while pending:
-            w = pending.pop()
-            pending.extend(w.winfo_children())
-            if isinstance(w, tk.Checkbutton):
-                var = variables[str(w.cget("variable"))]
-                watch = var is self.watch_var
-                new = ModernCheck(w.master, w.cget("text"), var, self.on_watch_toggle if watch else None,
-                                  "#dc2626" if watch else COLOR_TEXT, watch)
-                info = w.pack_info()
-                new.pack(before=w, side=info["side"], padx=info["padx"])
-                w.destroy()
-            elif isinstance(w, tk.Button):
-                bg, hover = BUTTON_COLORS.get(w.cget("bg"), (COLOR_ACCENT, "#2057cf"))
-                w.config(bg=bg, fg="white", activebackground=hover, activeforeground="white", relief="flat",
-                         bd=0, font=(FONT, 9, "bold"), padx=14, pady=6, cursor="hand2")
-                w.bind("<Enter>", lambda _e, b=w, c=hover: b.config(bg=c))
-                w.bind("<Leave>", lambda _e, b=w, c=bg: b.config(bg=c))
-            elif isinstance(w, tk.Text):
-                w.config(font=("Consolas", 10), bg="#fafbfc", fg=COLOR_TEXT, relief="flat", bd=0,
-                         highlightthickness=1, highlightbackground=COLOR_BORDER,
-                         highlightcolor=COLOR_ACCENT, selectbackground="#bfdbfe", padx=8, pady=8)
-                w.vbar.pack_forget()
-                sb = ttk.Scrollbar(w.frame, orient="vertical", command=w.yview)
-                sb.pack(side="right", fill="y")
-                w.config(yscrollcommand=sb.set)
-            elif isinstance(w, tk.Entry):
-                w.config(font=(FONT, 10), relief="flat", bd=0, highlightthickness=1,
-                         highlightbackground=COLOR_BORDER, highlightcolor=COLOR_ACCENT)
-                w.grid_configure(ipady=4)
-            elif isinstance(w, (tk.Frame, tk.Label)) and not isinstance(w, ModernCheck):
-                # leave the white summary card and its badge as they are
-                if w is not self.badge and w.cget("bg") != "white":
-                    w.config(bg=COLOR_BG)
-                    if isinstance(w, tk.Label):
-                        w.config(font=(FONT, 9, "bold" if "bold" in str(w.cget("font")) else "normal"))
-        self.ai_box.tag_configure("diff", background="#FFF3A3", foreground="#8A1C1C")
-
-    # ---- history -> restore ----------------------------------------------
-    def _run_sanitize(self, text):
-        out = super()._run_sanitize(text)
-        if self.san.stats and self.history and self.history[0]["output"] == out:
-            used, todo = {}, PLACEHOLDER_RE.findall(out)
-            while todo:  # includes placeholders nested inside values
-                key = f"[{todo.pop()}]"
-                if key in self.san.rev and key not in used:
-                    used[key] = self.san.rev[key]
-                    todo += PLACEHOLDER_RE.findall(used[key])
-            self.history[0].update(original=text, map=used)
-            self._save_history()
-        return out
-
-    def _save_history(self):
-        safe = []
-        for h in self.history:
-            item = {k: v for k, v in h.items() if k not in ("original", "map")}
-            if "map" in h:
-                blob = win32crypt.CryptProtectData(json.dumps(h["map"]).encode(), None, None, None, None, 0)
-                item["locked"] = base64.b64encode(blob).decode()
-            safe.append(item)
-        try:
-            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(safe, f, indent=2, ensure_ascii=False)
-        except OSError as ex:
-            self.status_var.set(f"WARNING: could not save history: {ex}")
-
-    def _load_history(self):
-        items = super()._load_history()
-        for h in items:
-            if "locked" in h:
-                try:
-                    blob = base64.b64decode(h["locked"])
-                    h["map"] = json.loads(win32crypt.CryptUnprotectData(blob, None, None, None, 0)[1])
-                    del h["locked"]
-                except Exception:
-                    pass  # saved by another Windows user or PC
-        return items
-
-    def open_history(self):
-        sel = self.tree.selection()
-        if not sel:
-            return
-        h = self.history[int(sel[0])]
-        self._set(self.ai_box, h["output"])
-        self._highlight(self.ai_box)
-        restored = ""
-        if not PLACEHOLDER_RE.search(h["output"]):
-            msg = "Plain xxx masking cannot be restored."
-        elif "map" in h:
-            temp = Sanitizer()
-            temp.rev = h["map"]
-            restored, _unknown = temp.restore(h["output"])
-            msg = "Restored from history."
-        else:
-            # never guess with the current mapping: the same placeholder may mean another value now
-            msg = "From an earlier session: use Load Mapping, then click Restore Originals."
-        self._set(self.restored_box, restored)
-        self._show_summary(h["stats"])
-        self.nb.select(1)
-        self.status_var.set(msg)
-
-    def __init__(self, root):
-        super().__init__(root)
-        seen = {}
-        for h in self.history:
-            for key, value in h.get("map", {}).items():
-                seen.setdefault(key, set()).add(value)
-        # load only keys that mean exactly one value, never guess
-        self.san.load_map({k: next(iter(v)) for k, v in seen.items() if len(v) == 1})
-
-        used = [p for h in self.history for p in PLACEHOLDER_RE.findall(h["output"])]
-        used += [k.strip("[]") for k in seen]
-        try:
-            with open(COUNTER_FILE, "r", encoding="utf-8") as f:
-                used += [f"{cat}_{n}" for cat, n in json.load(f).items()]
-        except (OSError, ValueError):
-            pass  # first run
-        for item in used:
-            cat, n = item.rsplit("_", 1)
-            self.san.counts[cat] = max(self.san.counts.get(cat, 0), int(n))
-
-    def save_settings(self):
-        super().save_settings()
-        try:
-            with open(COUNTER_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.san.counts, f)  # numbers only, no secrets
-        except OSError as ex:
-            self.status_var.set(f"WARNING: could not save counters: {ex}")
-
-    def reset_mapping(self):
-        counts = dict(self.san.counts)
-        super().reset_mapping()
-        self.san.counts = counts  # never reuse a number
-
-    def restore_clicked(self):
-        text = self._get(self.ai_box)
-        entry = next((h for h in self.history if h["output"].strip() == text.strip()), None)
-        if entry and "map" in entry:
-            temp = Sanitizer()
-            temp.rev = entry["map"]
-            self._set(self.restored_box, temp.restore(text)[0])
-            self.status_var.set("Restored using this item's own mapping.")
-            return
-        if entry and not messagebox.askyesno(
-                "No Saved Mapping",
-                "This history item has no saved mapping, so the current one may insert WRONG values.\n\nContinue?",
-                icon="warning", default="no"):
-            return
-        super().restore_clicked()
-
-    def _sync_panes(self, left, right):
-        from tkinter import font as tkfont
-        boxes = (left, right)
-        tab = left.frame.master.master
-        for w in tab.grid_slaves(row=1):      # move the buttons down one row
-            w.grid_configure(row=2)
-        state = {"col": 0, "active": left}
-        char = tkfont.Font(font=left.cget("font")).measure("0")
-
-        def metrics():
-            longest = max(len(line.expandtabs()) for b in boxes for line in self._get(b).split("\n"))
-            visible = max(1, (min(b.winfo_width() for b in boxes) - 20) // char)
-            return max(1, longest + 2), visible
-
-        def scroll(col):                      # both panes go to the same character column
-            longest, visible = metrics()
-            state["col"] = max(0, min(int(col), longest - visible))
-            for b in boxes:
-                b.xview_moveto(0)
-                b.xview_scroll(state["col"], "units")
-            draw()
-
-        def draw():
-            longest, visible = metrics()
-            if state["col"] > max(0, longest - visible):
-                scroll(state["col"])
-                return
-            bar.set(state["col"] / longest, min(1.0, (state["col"] + visible) / longest))
-
-        def command(action, value, unit=None):
-            longest, visible = metrics()
-            if action == "moveto":
-                scroll(float(value) * longest)
-            else:
-                scroll(state["col"] + int(value) * (visible if unit == "pages" else 4))
-
-        def wheel(event):
-            scroll(state["col"] + (-8 if event.delta > 0 else 8))
-            return "break"
-
-        bar = ttk.Scrollbar(tab, orient="horizontal", command=command)
-        bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=4)
-
-        for box, other in ((left, right), (right, left)):
-            vbar = next(c for c in box.frame.winfo_children() if isinstance(c, ttk.Scrollbar))
-
-            def on_y(first, last, src=box, dst=other, sb=vbar):
-                sb.set(first, last)
-                if state["active"] is src and self._get(src) and self._get(dst):
-                    dst.yview_moveto(first)
-
-            box.config(yscrollcommand=on_y, xscrollcommand=lambda *_: self.root.after_idle(draw))
-            for w in (box, vbar):
-                w.bind("<Enter>", lambda _e, b=box: state.update(active=b), add="+")
-            box.bind("<Shift-MouseWheel>", wheel)        
 
 def main():
     root = tk.Tk()
@@ -1173,7 +1006,7 @@ def main():
         "Unexpected error", "".join(traceback.format_exception(exc, val, tb))
     )
 
-    # Prefer ICO, fall back to PNG
+    # Prefer ICO, fall back to PNGs
     try:
         root.iconbitmap(resource_path("content_sanitizer.ico"))
     except Exception:
@@ -1182,10 +1015,9 @@ def main():
         except Exception:
             pass
 
-    # App(root)
-    # PlusApp(root)
     ThemedApp(root)
     root.mainloop()
+
 
 if __name__ == "__main__":
     main()

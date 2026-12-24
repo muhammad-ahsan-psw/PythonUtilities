@@ -45,6 +45,9 @@ BC_CANDIDATES = (
     r"D:\SOFTWARE\Beyond.Compare.4.4.2.26348.Portable-BlackJoomla.com\Beyond.Compare.4.4.2.26348.Portable-BlackJoomla.com\App\BCompare64\BCompare.exe",
 )
 
+STATUS_COLORS = {"New": COLOR_GREEN, "Modified": COLOR_ACCENT, "Unchanged": "#94a3b8",
+                 "Orphan backups": COLOR_PURPLE, "On Hold": "#9a3412"}
+
 def _darken(hex_color, factor=0.88):
     hex_color = hex_color.lstrip("#")
     r, g, b = (int(hex_color[i:i + 2], 16) for i in (0, 2, 4))
@@ -294,7 +297,7 @@ def bind_clean_copy(widget):
 #             tk.Label(item, text=title, font=(FONT, 10), bg=fill, fg=COLOR_MUTED,
 #                      bd=0, padx=0).pack(side="left")
 #             tk.Label(item, text=number, font=("Segoe UI Semibold", 10), bg=fill,
-#                      fg=colors.get(title, COLOR_TEXT) if number else COLOR_MUTED,
+#                      fg=STATUS_COLORS.get(title, COLOR_TEXT) if number else COLOR_MUTED,
 #                      bd=0, padx=0).pack(side="left", padx=(8, 0))
 #         if counts:
 #             box.pack()
@@ -318,7 +321,7 @@ def make_count_bar(parent, bg=COLOR_CARD):
             item = tk.Frame(bar, bg=bg)
             item.grid(row=0, column=i, sticky="w", padx=8)
             tk.Label(item, text=number, font=("Segoe UI Semibold", 13), bg=bg, bd=0, padx=0, pady=0,
-                     fg=colors.get(title, COLOR_TEXT) if number else COLOR_TEXT).pack(anchor="w")
+                     fg=STATUS_COLORS.get(title, COLOR_TEXT) if number else COLOR_TEXT).pack(anchor="w")
             tk.Label(item, text=title, font=(FONT, 9), bg=bg, fg=COLOR_MUTED,
                      bd=0, padx=0, pady=0).pack(anchor="w")
 
@@ -340,15 +343,13 @@ def make_count_boxes(parent, bg=COLOR_BG):
             tk.Label(box, text=title, font=(FONT, 8), bg=COLOR_CARD,
                      fg=COLOR_MUTED).pack(side="left", padx=(7, 5), pady=2)
             tk.Label(box, text=number, font=("Segoe UI Semibold", 9), bg=COLOR_CARD,
-                     fg=colors.get(title, COLOR_TEXT) if number else COLOR_MUTED).pack(side="left", padx=(0, 7), pady=2)
+                     fg=STATUS_COLORS.get(title, COLOR_TEXT) if number else COLOR_MUTED).pack(side="left", padx=(0, 7), pady=2)
 
     row.show = show
     return row
 
-def make_ratio_strip(parent, before=None):
+def make_ratio_strip(parent, before=None, footer="", badge=None, note=""):
     """Total + legend over a proportion bar. Call strip.show([("Total", n), (title, number), ...]); show([]) hides it."""
-    colors = {"New": COLOR_GREEN, "Modified": COLOR_ACCENT, "Unchanged": "#94a3b8"}
-    # strip = tk.Frame(parent, bg=COLOR_CARD) #added border lines using below
     strip = tk.Frame(parent, bg=COLOR_CARD, highlightthickness=1, highlightbackground=COLOR_BORDER, padx=10, pady=8)
 
     def show(counts):
@@ -363,23 +364,39 @@ def make_ratio_strip(parent, before=None):
         head.pack(fill="x")
         tk.Label(head, text="Total %d SP%s" % (total, "" if total == 1 else "s"), font=("Segoe UI Semibold", 12),
                  bg=COLOR_CARD, fg=COLOR_TEXT, padx=0).pack(side="left")
+        if badge:
+            text, fg, bg = badge
+            tk.Label(head, text=text, font=("Segoe UI Semibold", 9), fg=fg, bg=bg,
+                     padx=8, pady=1).pack(side="left", padx=(12, 0))
         for title, number in reversed(parts):       # packed from the right
             tk.Label(head, text=number, font=("Segoe UI Semibold", 9), bg=COLOR_CARD,
                      fg=COLOR_TEXT, padx=0).pack(side="right")
             tk.Label(head, text=title, font=(FONT, 9), bg=COLOR_CARD,
                      fg=COLOR_MUTED).pack(side="right", padx=(0, 3))
             tk.Label(head, text="●", font=(FONT, 9), bg=COLOR_CARD,
-                     fg=colors.get(title, COLOR_MUTED), padx=0).pack(side="right", padx=(16, 0))
+                     fg=STATUS_COLORS.get(title, COLOR_MUTED), padx=0).pack(side="right", padx=(16, 0))
 
         track = tk.Frame(strip, bg="#f1f5f9", height=6)
         track.pack(fill="x", pady=(4, 0))
+        bar_parts = [(t, n) for t, n in parts if n and t != "Orphan backups"]
+        whole = sum(n for _t, n in bar_parts)
         x = 0.0
-        for title, number in parts:
-            if number:
-                share = number / total
-                tk.Frame(track, bg=colors.get(title, COLOR_MUTED)).place(relx=x, relwidth=share, relheight=1)
-                x += share
+        for title, number in bar_parts:
+            share = number / whole
+            tk.Frame(track, bg=STATUS_COLORS.get(title, COLOR_MUTED)).place(relx=x, relwidth=share, relheight=1)
+            x += share
 
+        if footer:
+            line = tk.Frame(strip, bg=COLOR_CARD)
+            line.pack(fill="x", pady=(6, 0))
+            segments = [(footer, COLOR_MUTED)] if isinstance(footer, str) else footer
+            for text, fg in segments:
+                tk.Label(line, text=text, font=(FONT, 9), bg=COLOR_CARD, fg=fg,
+                         bd=0, padx=0, justify="left").pack(side="left")
+        if note:
+            tk.Label(strip, text=note, font=(FONT, 9), bg=COLOR_CARD, fg=COLOR_MUTED, padx=0,
+                     justify="left", anchor="w", wraplength=860).pack(fill="x", pady=(4, 0))
+            
         strip.pack(fill="x", pady=(12, 0), before=before)
 
     strip.show = show
@@ -3007,7 +3024,7 @@ class SPFileGenerator:
         self.clear_inputs(notify=False)
         messagebox.showinfo("Deleted", "Deleted:\n\n" + "\n".join(targets))
 
-    def show_list_dialog(self, title, summary, rows, notes=None, notes_title="Warnings", counts=None, badge=None):
+    def show_list_dialog(self, title, summary, rows, notes=None, notes_title="Warnings", counts=None, badge=None, note=""):
         """rows: list of (sp_name, status) tuples."""
         win = tk.Toplevel(self.root)
         win.title(title)
@@ -3020,10 +3037,14 @@ class SPFileGenerator:
         #     win, text=summary, font=(FONT, 10), bg=COLOR_BG, fg=COLOR_TEXT,
         #     justify="left", wraplength=520, anchor="w",
         # ).pack(fill="x", padx=14, pady=(14, 6))
-        card = make_summary_card(win, "SQL Files Summary", summary, badge)
-        card.show(counts or [])
-        card.pack(fill="x", padx=14, pady=(14, 8))
+        # card = make_summary_card(win, "SQL Files Summary", summary, badge)
+        # card.show(counts or [])
+        # card.pack(fill="x", padx=14, pady=(14, 8))
 
+        card = make_ratio_strip(win, footer=summary, badge=badge, note=note)
+        card.show(counts or [])
+        card.pack_configure(padx=14, pady=(14, 8))
+        
         if notes:
             nbox = make_code_box(win, height=6, wrap=tk.WORD)
             nbox.pack(fill="x", padx=14, pady=(0, 6))
@@ -3266,6 +3287,10 @@ class SPFileGenerator:
 
         scripts_names, backup_names = names_by_tag[scripts_tag], names_by_tag["Backup"]
         held_sps = sorted((n for n in scripts_names | backup_names if self.is_held(n)), key=str.lower)
+        held_s = len(scripts_names & set(held_sps))
+        held_b = len(backup_names & set(held_sps))
+        muted_n = sum(self.is_muted(n) for n in scripts_names | backup_names)
+
         scripts_names -= set(held_sps)
         backup_names -= set(held_sps)
         new_sps = sorted(scripts_names - backup_names, key=str.lower)
@@ -3341,15 +3366,30 @@ class SPFileGenerator:
             )
             return
 
-        summary = (
-            "Scripts Folder: " + scripts_tag + " · Validated " + str(checked)
-            + " SQL file(s) · Muted checks excluded." + old_note
-        )
+        files = []                                  # (count text, status)
+        if new_sps:
+            files.append((str(len(new_sps)), "New"))
+        for title, sps in (("Modified", modified_sps), ("Unchanged", unchanged_sps)):
+            if sps:
+                files.append(("(%d+%d)" % (len(sps), len(sps)), title))
+        if orphan_sps:
+            files.append((str(len(orphan_sps)), "Orphan backups"))
+        if held_sps:
+            files.append(("(%d+%d)" % (held_s, held_b) if held_s and held_b else str(held_s or held_b), "On Hold"))
+
+        summary = [("Scripts Folder: %s · %d SQL file(s)" % (scripts_tag, checked), COLOR_MUTED)]
+        for i, (count, title) in enumerate(files):
+            letter = "H" if title == "On Hold" else title[0]      # "O" is Orphan backups
+            summary += [((" + " if i else " = ") + count + "(", COLOR_MUTED),
+                        (letter, STATUS_COLORS[title]), (")", COLOR_MUTED)]
+        summary.append((" · Muted checks excluded (%d SP)" % muted_n if muted_n else " · No muted checks",
+                        COLOR_MUTED))
+        
         badge = (("⚠ Warnings", "#b45309", "#fef3c7") if warnings
                  else ("✔ No Errors", "#15803d", "#dcfce7"))
         self.show_list_dialog(
             "Verified - " + scripts_tag + (" (with warnings)" if warnings else ""),
-            summary, rows, notes=warnings, counts=counts, badge=badge,
+            summary, rows, notes=warnings, counts=counts, badge=badge, note=old_note.strip(),
         )
 
     def open_url_generator(self):
